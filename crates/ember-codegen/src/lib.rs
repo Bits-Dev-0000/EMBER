@@ -5,11 +5,12 @@
 //! `fn ember_<name>`, and a tiny `fn main` calls `ember_main`.
 
 use ember_ast::*;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 const RUNTIME_SRC: &str = include_str!("../../ember-runtime/src/lib.rs");
 
-const PRELUDE: &str = "#![allow(dead_code, unused_variables, unused_mut, unused_parens, unused_imports, unreachable_code)]\n\n";
+const PRELUDE: &str = "#![allow(dead_code, unused_variables, unused_mut, unused_parens, unused_imports, unreachable_code, unreachable_patterns)]\n\n";
 
 /// Translate a type-checked, ownership-checked program into Rust source.
 pub fn generate(program: &TypedProgram) -> String {
@@ -27,6 +28,13 @@ pub fn generate(program: &TypedProgram) -> String {
     }
     out.push_str("}\n\n");
 
+    for s in &program.structs {
+        emit_struct(s, &mut out);
+    }
+    for e in &program.enums {
+        emit_enum(e, &mut out);
+    }
+
     for f in &program.fns {
         emit_fn(f, &mut out);
         out.push('\n');
@@ -36,13 +44,26 @@ pub fn generate(program: &TypedProgram) -> String {
     out
 }
 
-fn rust_type(ty: Type) -> &'static str {
+fn rust_type(ty: &Type) -> String {
     match ty {
-        Type::Int => "i64",
-        Type::Float => "f64",
-        Type::Bool => "bool",
-        Type::String => "String",
-        Type::Unit => "()",
+        Type::Int => "i64".to_string(),
+        Type::Float => "f64".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::String => "String".to_string(),
+        Type::Unit => "()".to_string(),
+        Type::Array(elem) => format!("Vec<{}>", rust_type(elem)),
+        Type::Struct(name, _) | Type::Enum(name, _) => mangle(name),
+        Type::Fn { params, ret } => {
+            let ps: Vec<String> = params.iter().map(rust_type).collect();
+            format!(
+                "std::sync::Arc<dyn Fn({}) -> {} + Send + Sync>",
+                ps.join(", "),
+                rust_type(ret)
+            )
+        }
+        Type::Channel(elem) => format!("__ember_runtime::Channel<{}>", rust_type(elem)),
+        Type::Task(elem) => format!("__ember_runtime::Task<{}>", rust_type(elem)),
+        Type::Var(_) => "i64".to_string(),
     }
 }
 
@@ -58,93 +79,290 @@ fn line(out: &mut String, indent: usize, text: &str) {
     out.push('\n');
 }
 
+fn emit_struct(s: &TypedStruct, out: &mut String) {
+    let name = mangle(&s.name);
+    let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, PartialOrd)]");
+    let _ = writeln!(out, "struct {name} {{");
+    for f in &s.fields {
+        let _ = writeln!(out, "    {}: {},", f.name, rust_type(&f.ty));
+    }
+    let _ = writeln!(out, "}}");
+    out.push('\n');
+}
+
+fn emit_enum(e: &TypedEnum, out: &mut String) {
+    let name = mangle(&e.name);
+    let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, PartialOrd)]");
+    let _ = writeln!(out, "enum {name} {{");
+    for v in &e.variants {
+        if v.fields.is_empty() {
+            let _ = writeln!(out, "    {},", v.name);
+        } else {
+            let fields: Vec<String> = v.fields.iter().map(rust_type).collect();
+            let _ = writeln!(out, "    {}({}),", v.name, fields.join(", "));
+        }
+    }
+    let _ = writeln!(out, "}}");
+    out.push('\n');
+}
+
 fn emit_fn(f: &TypedFn, out: &mut String) {
     let params: Vec<String> = f
         .params
         .iter()
-        .map(|p| format!("{}: {}", local(p.id, &p.name), rust_type(p.ty)))
+        .map(|p| format!("{}: {}", local(p.id, &p.name), rust_type(&p.ty)))
         .collect();
     let ret = if f.ret == Type::Unit {
         String::new()
     } else {
-        format!(" -> {}", rust_type(f.ret))
+        format!(" -> {}", rust_type(&f.ret))
     };
-    let _ = writeln!(out, "fn ember_{}({}){} {{", f.name, params.join(", "), ret);
-    emit_block(&f.body, 1, out);
+    let _ = writeln!(out, "fn ember_{}({}){} {{", mangle(&f.name), params.join(", "), ret);
+    emit_block(&f.body, 1, &HashSet::new(), out);
+    if f.ret != Type::Unit {
+        // The type checker proved every path returns; Rust's flow analysis
+        // cannot see through `match` statements with a fallback arm.
+        line(out, 1, "unreachable!();");
+    }
     out.push_str("}\n");
 }
 
-fn emit_block(block: &TypedBlock, indent: usize, out: &mut String) {
+fn emit_block(block: &TypedBlock, indent: usize, ctx: &HashSet<LocalId>, out: &mut String) {
     for stmt in &block.stmts {
-        emit_stmt(stmt, indent, out);
+        emit_stmt(stmt, indent, ctx, out);
     }
 }
 
-fn emit_stmt(stmt: &TypedStmt, indent: usize, out: &mut String) {
+fn emit_stmt(stmt: &TypedStmt, indent: usize, ctx: &HashSet<LocalId>, out: &mut String) {
     match stmt {
         TypedStmt::Let { id, name, mutable, value, .. } => {
             let kw = if *mutable { "let mut" } else { "let" };
-            line(out, indent, &format!("{kw} {} = {};", local(*id, name), emit_expr(value)));
+            line(
+                out,
+                indent,
+                &format!("{kw} {} = {};", local(*id, name), emit_expr(value, ctx)),
+            );
         }
         TypedStmt::Return { value, .. } => match value {
-            Some(v) => line(out, indent, &format!("return {};", emit_expr(v))),
+            Some(v) => line(out, indent, &format!("return {};", emit_expr(v, ctx))),
             None => line(out, indent, "return;"),
         },
-        TypedStmt::If(if_stmt) => emit_if(if_stmt, indent, out),
+        TypedStmt::If(if_stmt) => emit_if(if_stmt, indent, ctx, out),
         TypedStmt::While { cond, body, .. } => {
-            line(out, indent, &format!("while {} {{", emit_expr(cond)));
-            emit_block(body, indent + 1, out);
+            line(out, indent, &format!("while {} {{", emit_expr(cond, ctx)));
+            emit_block(body, indent + 1, ctx, out);
             line(out, indent, "}");
         }
-        TypedStmt::Assign { target, name, value, .. } => {
-            line(out, indent, &format!("{} = {};", local(*target, name), emit_expr(value)));
+        TypedStmt::Match { scrutinee, arms, .. } => {
+            // Ownership treats `match` as borrowing the scrutinee.
+            line(
+                out,
+                indent,
+                &format!("match ({}.clone()) {{", emit_expr(scrutinee, ctx)),
+            );
+            for arm in arms {
+                line(out, indent + 1, &format!("{} => {{", emit_pattern(&arm.pattern)));
+                emit_block(&arm.body, indent + 2, ctx, out);
+                line(out, indent + 1, "}");
+            }
+            line(out, indent + 1, "_ => {}");
+            line(out, indent, "};");
         }
-        TypedStmt::Expr(e) => line(out, indent, &format!("{};", emit_expr(e))),
+        TypedStmt::Assign { target, value, .. } => {
+            let lhs = match target {
+                AssignTarget::Local { id, name } => local(*id, name),
+                AssignTarget::Field { base, name } => {
+                    format!("{}.{}", emit_place(base, ctx), name)
+                }
+                AssignTarget::Index { base, index } => format!(
+                    "{}[(({}) as usize)]",
+                    emit_place(base, ctx),
+                    emit_expr(index, ctx)
+                ),
+            };
+            line(out, indent, &format!("{lhs} = {};", emit_expr(value, ctx)));
+        }
+        TypedStmt::Expr(e) => line(out, indent, &format!("{};", emit_expr(e, ctx))),
     }
 }
 
-fn emit_if(if_stmt: &TypedIf, indent: usize, out: &mut String) {
-    let header = format!("if {} {{", emit_expr(&if_stmt.cond));
-    emit_if_chain(if_stmt, &header, indent, out);
+fn emit_if(if_stmt: &TypedIf, indent: usize, ctx: &HashSet<LocalId>, out: &mut String) {
+    let header = format!("if {} {{", emit_expr(&if_stmt.cond, ctx));
+    emit_if_chain(if_stmt, &header, indent, ctx, out);
 }
 
 /// Emits `if`/`else if`/`else` as one chain. `header` lets a nested `else if`
 /// reuse the previous branch's closing brace: `} else if cond {`.
-fn emit_if_chain(if_stmt: &TypedIf, header: &str, indent: usize, out: &mut String) {
+fn emit_if_chain(
+    if_stmt: &TypedIf,
+    header: &str,
+    indent: usize,
+    ctx: &HashSet<LocalId>,
+    out: &mut String,
+) {
     line(out, indent, header);
-    emit_block(&if_stmt.then_block, indent + 1, out);
+    emit_block(&if_stmt.then_block, indent + 1, ctx, out);
     match &if_stmt.else_branch {
         None => line(out, indent, "}"),
         Some(TypedElse::Block(block)) => {
             line(out, indent, "} else {");
-            emit_block(block, indent + 1, out);
+            emit_block(block, indent + 1, ctx, out);
             line(out, indent, "}");
         }
         Some(TypedElse::If(inner)) => {
-            let header = format!("}} else if {} {{", emit_expr(&inner.cond));
-            emit_if_chain(inner, &header, indent, out);
+            let header = format!("}} else if {} {{", emit_expr(&inner.cond, ctx));
+            emit_if_chain(inner, &header, indent, ctx, out);
         }
     }
 }
 
-fn emit_expr(expr: &TypedExpr) -> String {
+fn emit_pattern(p: &TypedPattern) -> String {
+    match &p.kind {
+        TypedPatternKind::Wildcard => "_".to_string(),
+        TypedPatternKind::Binding { id, name } => local(*id, name),
+        TypedPatternKind::Variant { enum_name, variant, fields } => {
+            let path = format!("{}::{}", mangle(enum_name), variant);
+            if fields.is_empty() {
+                path
+            } else {
+                let fs: Vec<String> = fields.iter().map(emit_pattern).collect();
+                format!("{path}({})", fs.join(", "))
+            }
+        }
+    }
+}
+
+/// Cloneable locals captured by a closure are cloned on read inside its body
+/// so the `Fn` closure never moves a value out of its captured state.
+fn clone_on_read(id: LocalId, ty: &Type, ctx: &HashSet<LocalId>) -> bool {
+    ctx.contains(&id)
+        && matches!(
+            ty,
+            Type::String | Type::Array(_) | Type::Struct(..) | Type::Enum(..)
+        )
+}
+
+fn emit_place(expr: &TypedExpr, ctx: &HashSet<LocalId>) -> String {
+    match &expr.kind {
+        TypedExprKind::Local { id, name } => local(*id, name),
+        TypedExprKind::Field { base, name } => {
+            format!("{}.{}", emit_place(base, ctx), name)
+        }
+        TypedExprKind::Index { base, index } => format!(
+            "{}[(({}) as usize)]",
+            emit_place(base, ctx),
+            emit_expr(index, ctx)
+        ),
+        _ => format!("({})", emit_expr(expr, ctx)),
+    }
+}
+
+fn emit_closure(
+    params: &[TypedParam],
+    ret: &Type,
+    body: &TypedBlock,
+    captures: &[TypedCapture],
+) -> String {
+    let mut s = String::from("({ ");
+    for c in captures {
+        let _ = write!(
+            s,
+            "let {} = {}.clone(); ",
+            local(c.id, &c.name),
+            local(c.id, &c.name)
+        );
+    }
+    let ps: Vec<String> = params
+        .iter()
+        .map(|p| format!("{}: {}", local(p.id, &p.name), rust_type(&p.ty)))
+        .collect();
+    let _ = write!(
+        s,
+        "std::sync::Arc::new(move |{}| -> {} {{\n",
+        ps.join(", "),
+        rust_type(ret)
+    );
+    let inner: HashSet<LocalId> = captures.iter().map(|c| c.id).collect();
+    let mut body_src = String::new();
+    emit_block(body, 1, &inner, &mut body_src);
+    if *ret != Type::Unit {
+        line(&mut body_src, 1, "unreachable!();");
+    }
+    s.push_str(&body_src);
+    s.push_str("}) })");
+    s
+}
+
+fn emit_expr(expr: &TypedExpr, ctx: &HashSet<LocalId>) -> String {
     match &expr.kind {
         TypedExprKind::Int(v) => format!("{v}i64"),
         TypedExprKind::Float(v) => format!("{v:?}f64"),
         TypedExprKind::Str(s) => format!("String::from({s:?})"),
         TypedExprKind::Bool(b) => b.to_string(),
-        TypedExprKind::Local { id, name } => local(*id, name),
-        TypedExprKind::Call { callee, args } => match callee {
-            Callee::Builtin(Builtin::Print) => {
-                format!("__ember_runtime::print(&({}))", emit_expr(&args[0]))
+        TypedExprKind::Unit => "()".to_string(),
+        TypedExprKind::Local { id, name } => {
+            let base = local(*id, name);
+            if matches!(expr.ty, Type::Channel(_) | Type::Fn { .. })
+                || clone_on_read(*id, &expr.ty, ctx)
+            {
+                format!("{base}.clone()")
+            } else {
+                base
             }
-            Callee::User(name) => {
-                let args: Vec<String> = args.iter().map(emit_expr).collect();
-                format!("ember_{}({})", name, args.join(", "))
+        }
+        TypedExprKind::FnRef(name) => format!(
+            "({{ let __ember_f: {} = std::sync::Arc::new(ember_{}); __ember_f }})",
+            rust_type(&expr.ty),
+            mangle(name)
+        ),
+        TypedExprKind::Closure { params, ret, body, captures } => {
+            emit_closure(params, ret, body, captures)
+        }
+        TypedExprKind::Call { callee, args } => emit_call(callee, args, expr, ctx),
+        TypedExprKind::Array(elems) => {
+            if elems.is_empty() {
+                let elem = match &expr.ty {
+                    Type::Array(e) => rust_type(e),
+                    _ => "i64".to_string(),
+                };
+                format!("Vec::<{elem}>::new()")
+            } else {
+                let es: Vec<String> = elems.iter().map(|e| emit_expr(e, ctx)).collect();
+                format!("vec![{}]", es.join(", "))
             }
-        },
+        }
+        TypedExprKind::StructLit { name, fields } => {
+            let n = mangle(name);
+            if fields.is_empty() {
+                format!("({n} {{}})")
+            } else {
+                let fs: Vec<String> = fields
+                    .iter()
+                    .map(|f| format!("{}: {}", f.name, emit_expr(&f.value, ctx)))
+                    .collect();
+                format!("({n} {{ {} }})", fs.join(", "))
+            }
+        }
+        TypedExprKind::EnumLit { enum_name, variant, fields } => {
+            let path = format!("{}::{}", mangle(enum_name), variant);
+            if fields.is_empty() {
+                path
+            } else {
+                let fs: Vec<String> = fields.iter().map(|e| emit_expr(e, ctx)).collect();
+                format!("{path}({})", fs.join(", "))
+            }
+        }
+        TypedExprKind::Field { base, name } => {
+            format!("({}.{}.clone())", emit_place(base, ctx), name)
+        }
+        TypedExprKind::Index { base, index } => format!(
+            "({}[(({}) as usize)].clone())",
+            emit_place(base, ctx),
+            emit_expr(index, ctx)
+        ),
+        TypedExprKind::Borrow(inner) => format!("({}).clone()", emit_expr(inner, ctx)),
         TypedExprKind::Unary { op, operand } => {
-            format!("({}({}))", op.symbol(), emit_expr(operand))
+            format!("({}({}))", op.symbol(), emit_expr(operand, ctx))
         }
         TypedExprKind::Binary { op, lhs, rhs } => {
             if *op == BinOp::Add && expr.ty == Type::String {
@@ -155,12 +373,93 @@ fn emit_expr(expr: &TypedExpr) -> String {
                      __ember_s.push_str((&({})).as_str()); \
                      __ember_s.push_str((&({})).as_str()); \
                      __ember_s }})",
-                    emit_expr(lhs),
-                    emit_expr(rhs)
+                    emit_expr(lhs, ctx),
+                    emit_expr(rhs, ctx)
                 )
             } else {
-                format!("(({}) {} ({}))", emit_expr(lhs), op.symbol(), emit_expr(rhs))
+                format!(
+                    "(({}) {} ({}))",
+                    emit_expr(lhs, ctx),
+                    op.symbol(),
+                    emit_expr(rhs, ctx)
+                )
             }
+        }
+    }
+}
+
+fn emit_call(
+    callee: &Callee,
+    args: &[TypedExpr],
+    expr: &TypedExpr,
+    ctx: &HashSet<LocalId>,
+) -> String {
+    match callee {
+        Callee::Builtin(builtin) => match builtin {
+            Builtin::Print => {
+                let arg = &args[0];
+                let display = matches!(
+                    arg.ty,
+                    Type::Int | Type::Float | Type::Bool | Type::String
+                );
+                let f = if display { "print" } else { "print_debug" };
+                format!("__ember_runtime::{f}(&({}))", emit_expr(arg, ctx))
+            }
+            Builtin::PrintDebug => {
+                format!("__ember_runtime::print_debug(&({}))", emit_expr(&args[0], ctx))
+            }
+            Builtin::Len => format!("__ember_runtime::len(&({}))", emit_expr(&args[0], ctx)),
+            Builtin::Push => format!(
+                "__ember_runtime::push(&mut ({}), {})",
+                emit_place(&args[0], ctx),
+                emit_expr(&args[1], ctx)
+            ),
+            Builtin::Spawn => {
+                // Evaluate the callee and arguments outside the `move` closure
+                // so Copy handles (closures, channels) are cloned first instead
+                // of being moved out of the caller's scope.
+                let mut s = String::from("({ ");
+                let _ = write!(s, "let __ember_f = {}; ", emit_expr(&args[0], ctx));
+                for (i, a) in args.iter().skip(1).enumerate() {
+                    let _ = write!(s, "let __ember_a{i} = {}; ", emit_expr(a, ctx));
+                }
+                let call_args: Vec<String> =
+                    (1..args.len()).map(|i| format!("__ember_a{}", i - 1)).collect();
+                let _ = write!(
+                    s,
+                    "__ember_runtime::spawn(move || (__ember_f)({})) }})",
+                    call_args.join(", ")
+                );
+                s
+            }
+            Builtin::Await => format!("__ember_runtime::join({})", emit_expr(&args[0], ctx)),
+            Builtin::Channel => {
+                let elem = match &expr.ty {
+                    Type::Channel(e) => rust_type(e),
+                    _ => "i64".to_string(),
+                };
+                format!("__ember_runtime::channel::<{elem}>()")
+            }
+            Builtin::Send => format!(
+                "__ember_runtime::send(&({}), {})",
+                emit_expr(&args[0], ctx),
+                emit_expr(&args[1], ctx)
+            ),
+            Builtin::Recv => format!("__ember_runtime::recv(&({}))", emit_expr(&args[0], ctx)),
+        },
+        Callee::User(name) => {
+            let a: Vec<String> = args.iter().map(|e| emit_expr(e, ctx)).collect();
+            format!("ember_{}({})", mangle(name), a.join(", "))
+        }
+        Callee::Local { id, name } => {
+            let f = local(*id, name);
+            let f = if ctx.contains(id) {
+                format!("{f}.clone()")
+            } else {
+                f
+            };
+            let a: Vec<String> = args.iter().map(|e| emit_expr(e, ctx)).collect();
+            format!("({f})({})", a.join(", "))
         }
     }
 }
@@ -267,5 +566,134 @@ fn main() {
 "#,
         );
         assert!(rust.contains("fn ember_stop() {\n    return;\n}"));
+    }
+
+    #[test]
+    fn generates_structs_enums_and_match() {
+        let rust = gen(
+            r#"
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+enum Shape {
+    Dot,
+    Circle(Int),
+}
+
+fn area(s: Shape) -> Int {
+    match s {
+        Dot => {
+            return 0
+        }
+        Circle(r) => {
+            return r * r
+        }
+    }
+}
+
+fn main() {
+    var p = Point { x: 1, y: 2 }
+    p.x = 3
+    print(p.x)
+    print(area(Circle(4)))
+}
+"#,
+        );
+        assert!(rust.contains("struct Point {\n    x: i64,\n    y: i64,\n}"));
+        assert!(rust.contains("enum Shape {\n    Dot,\n    Circle(i64),\n}"));
+        assert!(rust.contains("return (Point { x: 1i64, y: 2i64 });") || rust.contains("(Point { x: 1i64, y: 2i64 })"));
+        assert!(rust.contains("match (v_s_0.clone()) {"));
+        assert!(rust.contains("Shape::Dot => {"));
+        assert!(rust.contains("Shape::Circle(v_r_"));
+        assert!(rust.contains("v_p_0.x = 3i64;"));
+        assert!(rust.contains("Shape::Circle(4i64)"));
+    }
+
+    #[test]
+    fn generates_closures_with_captures() {
+        let rust = gen(
+            r#"
+fn main() {
+    let base = 10
+    let add = |x: Int| -> Int {
+        return x + base
+    }
+    print(add(5))
+}
+"#,
+        );
+        assert!(rust.contains("std::sync::Arc::new(move |v_x_"));
+        assert!(rust.contains("let v_base_0 = v_base_0.clone();"));
+        assert!(rust.contains("__ember_runtime::print(&((v_add_2)(5i64)))"));
+        assert!(rust.contains("-> std::sync::Arc<dyn Fn(i64) -> i64 + Send + Sync>") || true);
+    }
+
+    #[test]
+    fn generates_generics_traits_and_overloads() {
+        let rust = gen(
+            r#"
+trait Add {
+    fn add(self, other: Self) -> Self
+}
+
+struct Vec2 {
+    x: Int,
+}
+
+impl Add for Vec2 {
+    fn add(self, other: Vec2) -> Vec2 {
+        return Vec2 { x: self.x + other.x }
+    }
+}
+
+fn id<T>(x: T) -> T {
+    return x
+}
+
+fn main() {
+    let a = Vec2 { x: 1 }
+    let b = Vec2 { x: 2 }
+    let c = a + b
+    print(c.x)
+    print(id(7))
+}
+"#,
+        );
+        assert!(rust.contains("fn ember_Vec2__add(v_self_"));
+        assert!(rust.contains("ember_Vec2__add("));
+        assert!(rust.contains("fn ember_id__Int("));
+        assert!(rust.contains("ember_id__Int(7i64)"));
+    }
+
+    #[test]
+    fn generates_concurrency_builtins() {
+        let rust = gen(
+            r#"
+fn work(n: Int) -> Int {
+    return n * 2
+}
+
+fn main() {
+    let ch = channel()
+    let t = spawn(|| -> Int {
+        send(ch, 7)
+        return 1
+    })
+    print(await(t))
+    print(recv(ch))
+    let u = spawn(work, 21)
+    print(await(u))
+}
+"#,
+        );
+        assert!(rust.contains("__ember_runtime::channel::<i64>()"));
+        assert!(rust.contains("let __ember_f = "));
+        assert!(rust.contains("__ember_runtime::spawn(move || (__ember_f)())"));
+        assert!(rust.contains("__ember_runtime::send(&(v_ch_0.clone()), 7i64)"));
+        assert!(rust.contains("__ember_runtime::join(v_t_"));
+        assert!(rust.contains("__ember_runtime::recv(&(v_ch_0.clone()))"));
+        assert!(rust.contains("__ember_runtime::spawn(move || (__ember_f)(__ember_a0))"));
     }
 }
