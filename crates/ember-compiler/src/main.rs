@@ -1,7 +1,8 @@
 //! `emberc` command-line interface.
 
-use ember_compiler::{build, check, emit_rust, EmberError};
+use ember_compiler::{build_file, check_file, emit_rust_file, EmberError};
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -78,12 +79,22 @@ fn parse_args(args: &[String], allow_output: bool) -> Result<(PathBuf, Option<Pa
     }
 }
 
-fn read_source(path: &Path) -> Result<String, EmberError> {
-    fs::read_to_string(path).map_err(|e| EmberError::Io(format!("cannot read {}: {e}", path.display())))
+/// `EMBER_COLOR=always|never` overrides detection; otherwise `NO_COLOR`
+/// disables color and a terminal on stderr enables it.
+fn use_color() -> bool {
+    match std::env::var("EMBER_COLOR").ok().as_deref() {
+        Some("always") | Some("1") => return true,
+        Some("never") | Some("0") => return false,
+        _ => {}
+    }
+    if std::env::var_os("NO_COLOR").map_or(false, |v| !v.is_empty()) {
+        return false;
+    }
+    std::io::stderr().is_terminal()
 }
 
 fn report(err: &EmberError) -> i32 {
-    eprintln!("{err}");
+    eprintln!("{}", err.render_colored(use_color()));
     1
 }
 
@@ -103,11 +114,7 @@ fn cmd_build(args: &[String]) -> i32 {
         Err(message) => return usage_error(&message),
     };
     let output = output.unwrap_or_else(|| default_output(&input));
-    let source = match read_source(&input) {
-        Ok(source) => source,
-        Err(err) => return report(&err),
-    };
-    match build(&source, &output) {
+    match build_file(&input, &output) {
         Ok(()) => 0,
         Err(err) => report(&err),
     }
@@ -118,11 +125,7 @@ fn cmd_check(args: &[String]) -> i32 {
         Ok(parsed) => parsed,
         Err(message) => return usage_error(&message),
     };
-    let source = match read_source(&input) {
-        Ok(source) => source,
-        Err(err) => return report(&err),
-    };
-    match check(&source) {
+    match check_file(&input) {
         Ok(_) => 0,
         Err(err) => report(&err),
     }
@@ -133,11 +136,7 @@ fn cmd_emit_rust(args: &[String]) -> i32 {
         Ok(parsed) => parsed,
         Err(message) => return usage_error(&message),
     };
-    let source = match read_source(&input) {
-        Ok(source) => source,
-        Err(err) => return report(&err),
-    };
-    match emit_rust(&source) {
+    match emit_rust_file(&input) {
         Ok(rust) => {
             print!("{rust}");
             0
@@ -151,10 +150,6 @@ fn cmd_run(args: &[String]) -> i32 {
         Ok(parsed) => parsed,
         Err(message) => return usage_error(&message),
     };
-    let source = match read_source(&input) {
-        Ok(source) => source,
-        Err(err) => return report(&err),
-    };
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -167,7 +162,7 @@ fn cmd_run(args: &[String]) -> i32 {
         std::env::consts::EXE_SUFFIX
     ));
 
-    if let Err(err) = build(&source, &exe) {
+    if let Err(err) = build_file(&input, &exe) {
         return report(&err);
     }
 

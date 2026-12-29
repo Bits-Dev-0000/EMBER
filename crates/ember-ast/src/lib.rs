@@ -42,6 +42,24 @@ impl Diagnostic {
     pub fn new(phase: &'static str, message: impl Into<String>, span: Option<Span>) -> Self {
         Self { phase, message: message.into(), span }
     }
+
+    /// Render with ANSI colors when `color` is true; the plain text is the
+    /// same as the [`fmt::Display`] output.
+    pub fn render_colored(&self, color: bool) -> String {
+        if !color {
+            return self.to_string();
+        }
+        match self.span {
+            Some(s) if s.line > 0 => format!(
+                "\x1b[1;31merror[{}]\x1b[0m: \x1b[1m{}\x1b[0m\n  \x1b[36m--> line {}, column {}\x1b[0m",
+                self.phase, self.message, s.line, s.col
+            ),
+            _ => format!(
+                "\x1b[1;31merror[{}]\x1b[0m: \x1b[1m{}\x1b[0m",
+                self.phase, self.message
+            ),
+        }
+    }
 }
 
 impl fmt::Display for Diagnostic {

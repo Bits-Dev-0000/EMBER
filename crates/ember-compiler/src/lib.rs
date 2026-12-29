@@ -1,8 +1,19 @@
 //! Compiler driver for Ember: runs the full pipeline
 //! (lex → parse → type check → ownership → Rust codegen → `rustc`) and
 //! exposes each stage for the `emberc` CLI and library users.
+//!
+//! Multi-file programs are flattened before type checking: every imported
+//! module's top-level declarations are prefixed with the alias it was imported
+//! under (`std::vec::push`-style names) and references inside each module are
+//! rewritten to match. Imports resolve relative to the importing file:
+//! `import "lib/math.emb" as m` loads `lib/math.emb`, and `import geo::vec`
+//! loads `geo/vec.emb` (optionally `as alias`). Each file is loaded once.
 
-use ember_ast::{Diagnostic, Program, TypedProgram};
+use ember_ast::{
+    Block, Diagnostic, ElseBranch, EnumDecl, Expr, ExprKind, FnDecl, IfStmt, ImplDecl, ImportDecl,
+    Pattern, PatternKind, Program, Span, Stmt, StructDecl, TraitDecl, TypeExpr, TypedProgram,
+};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +28,24 @@ pub enum EmberError {
     Io(String),
     /// `rustc` ran but failed to compile the generated Rust.
     Backend(String),
+}
+
+impl EmberError {
+    /// Render the error with ANSI colors when `color` is true. Plain output
+    /// (the [`fmt::Display`] form) is used when `color` is false.
+    pub fn render_colored(&self, color: bool) -> String {
+        if !color {
+            return self.to_string();
+        }
+        match self {
+            EmberError::Diagnostics(diags) => diags
+                .iter()
+                .map(|d| d.render_colored(true))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => format!("\x1b[1;31m{}\x1b[0m", other),
+        }
+    }
 }
 
 impl fmt::Display for EmberError {
@@ -47,23 +76,51 @@ pub fn parse(source: &str) -> Result<Program, EmberError> {
     ember_parser::parse_tokens(&tokens).map_err(|d| EmberError::Diagnostics(vec![d]))
 }
 
-/// Run the front end: parse, type-check and ownership-check `source`.
+/// Run the front end on `source`, resolving imports relative to the current
+/// directory: parse, load imports, type-check and ownership-check.
 pub fn check(source: &str) -> Result<TypedProgram, EmberError> {
-    let program = parse(source)?;
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    check_program(load_source(source, &dir)?)
+}
+
+/// Like [`check`], for a program file. Imports resolve relative to the file.
+pub fn check_file(path: &Path) -> Result<TypedProgram, EmberError> {
+    check_program(load_file(path)?)
+}
+
+fn check_program(program: Program) -> Result<TypedProgram, EmberError> {
     let typed = ember_typeck::check(&program).map_err(EmberError::Diagnostics)?;
     ember_ownership::check(&typed).map_err(EmberError::Diagnostics)?;
     Ok(typed)
 }
 
-/// Front end + code generation: return the standalone Rust source.
+/// Front end + code generation: return the standalone Rust source for
+/// `source` (imports resolve relative to the current directory).
 pub fn emit_rust(source: &str) -> Result<String, EmberError> {
-    let typed = check(source)?;
+    let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let typed = check_program(load_source(source, &dir)?)?;
+    Ok(ember_codegen::generate(&typed))
+}
+
+/// Like [`emit_rust`], for a program file. Imports resolve relative to the file.
+pub fn emit_rust_file(path: &Path) -> Result<String, EmberError> {
+    let typed = check_file(path)?;
     Ok(ember_codegen::generate(&typed))
 }
 
 /// Compile Ember `source` all the way to a native executable at `output`.
 pub fn build(source: &str, output: &Path) -> Result<(), EmberError> {
     let rust = emit_rust(source)?;
+    compile_rust(&rust, output)
+}
+
+/// Like [`build`], for a program file. Imports resolve relative to the file.
+pub fn build_file(path: &Path, output: &Path) -> Result<(), EmberError> {
+    let rust = emit_rust_file(path)?;
+    compile_rust(&rust, output)
+}
+
+fn compile_rust(rust: &str, output: &Path) -> Result<(), EmberError> {
     let rustc = find_rustc()?;
 
     let tmp = unique_temp_path("rs");
@@ -73,6 +130,583 @@ pub fn build(source: &str, output: &Path) -> Result<(), EmberError> {
     let result = run_rustc(&rustc, &tmp, output);
     let _ = fs::remove_file(&tmp);
     result
+}
+
+// ----- module loader and name rewriter --------------------------------------
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn load_source(source: &str, dir: &Path) -> Result<Program, EmberError> {
+    let mut root = parse(source)?;
+    let path = dir.join("<source>.emb");
+    flatten(&path, "", &mut root)
+}
+
+fn load_file(path: &Path) -> Result<Program, EmberError> {
+    let source = fs::read_to_string(path)
+        .map_err(|e| EmberError::Io(format!("cannot read {}: {e}", path.display())))?;
+    let mut root = parse(&source)?;
+    flatten(path, "", &mut root)
+}
+
+fn flatten(path: &Path, prefix: &str, root: &mut Program) -> Result<Program, EmberError> {
+    let mut out = Program {
+        items: Vec::new(),
+        structs: Vec::new(),
+        enums: Vec::new(),
+        traits: Vec::new(),
+        impls: Vec::new(),
+        imports: Vec::new(),
+    };
+    let mut loader = Loader {
+        loaded: HashMap::new(),
+        in_progress: vec![canonical(path)],
+    };
+    loader.load_parsed(path, prefix, root, &mut out)?;
+    Ok(out)
+}
+
+struct Loader {
+    /// Canonical path -> prefix it was first loaded under.
+    loaded: HashMap<PathBuf, String>,
+    in_progress: Vec<PathBuf>,
+}
+
+impl Loader {
+    fn load(
+        &mut self,
+        path: &Path,
+        prefix: &str,
+        origin: Option<Span>,
+        out: &mut Program,
+    ) -> Result<String, EmberError> {
+        let canon = canonical(path);
+        if let Some(existing) = self.loaded.get(&canon) {
+            return Ok(existing.clone());
+        }
+        if let Some(pos) = self.in_progress.iter().position(|p| *p == canon) {
+            let mut chain: Vec<String> = self.in_progress[pos..]
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            chain.push(canon.display().to_string());
+            return Err(EmberError::Diagnostics(vec![Diagnostic::new(
+                "import",
+                format!("import cycle: {}", chain.join(" -> ")),
+                origin,
+            )]));
+        }
+        let source = fs::read_to_string(path)
+            .map_err(|e| EmberError::Io(format!("cannot read {}: {e}", path.display())))?;
+        let mut program = parse(&source)?;
+
+        self.in_progress.push(canon.clone());
+        let result = self.load_parsed(path, prefix, &mut program, out);
+        self.in_progress.pop();
+        result?;
+        self.loaded.insert(canon, prefix.to_string());
+        Ok(prefix.to_string())
+    }
+
+    fn load_parsed(
+        &mut self,
+        path: &Path,
+        prefix: &str,
+        program: &mut Program,
+        out: &mut Program,
+    ) -> Result<(), EmberError> {
+        if prefix.is_empty() && program.imports.is_empty() {
+            // Single-file program: no rewriting needed.
+            out.items.append(&mut program.items);
+            out.structs.append(&mut program.structs);
+            out.enums.append(&mut program.enums);
+            out.traits.append(&mut program.traits);
+            out.impls.append(&mut program.impls);
+            return Ok(());
+        }
+
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let decls = DeclNames::collect(program);
+        let mut imports: Vec<(Vec<String>, String)> = Vec::new();
+
+        for imp in program.imports.iter() {
+            let (candidate, default_alias) = import_candidate(dir, imp);
+            if !candidate.is_file() {
+                return Err(EmberError::Diagnostics(vec![Diagnostic::new(
+                    "import",
+                    format!(
+                        "cannot find module `{}` (looked for {})",
+                        imp.path,
+                        candidate.display()
+                    ),
+                    Some(imp.span),
+                )]));
+            }
+            let alias = alias_ident(imp.alias.as_deref().unwrap_or(&default_alias));
+            let child_prefix = if prefix.is_empty() {
+                alias.clone()
+            } else {
+                format!("{prefix}::{alias}")
+            };
+            let actual = self.load(&candidate, &child_prefix, Some(imp.span), out)?;
+            imports.push((vec![alias], actual.clone()));
+            if !imp.is_path {
+                let segs: Vec<String> = imp.path.split("::").map(str::to_string).collect();
+                let already = imports.iter().any(|(p, _)| *p == segs);
+                if !already {
+                    imports.push((segs, actual));
+                }
+            }
+        }
+        // Longest matching qualifier first (so `a::b` wins over `a`).
+        imports.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut rewriter = Rewriter {
+            own_prefix: prefix.to_string(),
+            imports,
+            decls,
+            locals: Vec::new(),
+            type_params: Vec::new(),
+        };
+        rewriter.rewrite_module(program);
+
+        out.items.append(&mut program.items);
+        out.structs.append(&mut program.structs);
+        out.enums.append(&mut program.enums);
+        out.traits.append(&mut program.traits);
+        out.impls.append(&mut program.impls);
+        Ok(())
+    }
+}
+
+fn import_candidate(dir: &Path, imp: &ImportDecl) -> (PathBuf, String) {
+    if imp.is_path {
+        let rel = Path::new(&imp.path);
+        let stem = rel
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| imp.path.clone());
+        let mut candidate = dir.join(rel);
+        if rel.extension().is_none() {
+            candidate.set_extension("emb");
+        }
+        (candidate, stem)
+    } else {
+        let segs: Vec<&str> = imp.path.split("::").collect();
+        let default_alias = segs.last().copied().unwrap_or("module").to_string();
+        let mut candidate = dir.join(segs.iter().collect::<PathBuf>());
+        candidate.set_extension("emb");
+        (candidate, default_alias)
+    }
+}
+
+fn alias_ident(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    match cleaned.chars().next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => cleaned,
+        _ => format!("_{cleaned}"),
+    }
+}
+
+/// Top-level names declared by one module, used to qualify its own references.
+struct DeclNames {
+    values: HashSet<String>,
+    types: HashSet<String>,
+    enums: HashSet<String>,
+    /// Variant name -> first enum in this module declaring it.
+    variants: HashMap<String, String>,
+}
+
+impl DeclNames {
+    fn collect(program: &Program) -> Self {
+        let mut values = HashSet::new();
+        let mut types = HashSet::new();
+        let mut enums = HashSet::new();
+        let mut variants = HashMap::new();
+        for f in &program.items {
+            values.insert(f.name.clone());
+        }
+        for s in &program.structs {
+            types.insert(s.name.clone());
+        }
+        for e in &program.enums {
+            types.insert(e.name.clone());
+            enums.insert(e.name.clone());
+            for v in &e.variants {
+                variants
+                    .entry(v.name.clone())
+                    .or_insert_with(|| e.name.clone());
+            }
+        }
+        for t in &program.traits {
+            types.insert(t.name.clone());
+        }
+        DeclNames { values, types, enums, variants }
+    }
+}
+
+struct Rewriter {
+    own_prefix: String,
+    /// (qualifier segments, target prefix), longest qualifier first.
+    imports: Vec<(Vec<String>, String)>,
+    decls: DeclNames,
+    locals: Vec<HashSet<String>>,
+    type_params: Vec<HashSet<String>>,
+}
+
+impl Rewriter {
+    fn qualify_own(&self, name: &str) -> String {
+        if self.own_prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}::{name}", self.own_prefix)
+        }
+    }
+
+    fn is_local(&self, name: &str) -> bool {
+        self.locals.iter().rev().any(|scope| scope.contains(name))
+    }
+
+    fn is_type_param(&self, name: &str) -> bool {
+        self.type_params.iter().any(|scope| scope.contains(name))
+    }
+
+    fn push_scope(&mut self) {
+        self.locals.push(HashSet::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.locals.pop();
+    }
+
+    fn bind(&mut self, name: &str) {
+        if let Some(scope) = self.locals.last_mut() {
+            scope.insert(name.to_string());
+        }
+    }
+
+    fn import_qualified(&self, name: &str) -> Option<String> {
+        let segs: Vec<&str> = name.split("::").collect();
+        for (pattern, target) in &self.imports {
+            if segs.len() > pattern.len()
+                && segs.iter().zip(pattern.iter()).all(|(a, b)| a == b)
+            {
+                let rest = segs[pattern.len()..].join("::");
+                return Some(format!("{target}::{rest}"));
+            }
+        }
+        None
+    }
+
+    /// Rewrite a value position name (variable, call, function reference).
+    fn rewrite_value_name(&self, name: &str) -> String {
+        if self.is_local(name) {
+            return name.to_string();
+        }
+        if let Some(r) = self.import_qualified(name) {
+            return r;
+        }
+        let segs: Vec<&str> = name.split("::").collect();
+        if segs.len() == 1 {
+            if self.decls.values.contains(name) {
+                return self.qualify_own(name);
+            }
+            if let Some(en) = self.decls.variants.get(name) {
+                return self.qualify_own(&format!("{en}::{name}"));
+            }
+            return name.to_string();
+        }
+        if self.decls.enums.contains(segs[0]) {
+            return self.qualify_own(name);
+        }
+        name.to_string()
+    }
+
+    fn rewrite_variant_name(&self, name: &str) -> String {
+        if let Some(r) = self.import_qualified(name) {
+            return r;
+        }
+        let segs: Vec<&str> = name.split("::").collect();
+        if segs.len() == 1 {
+            if let Some(en) = self.decls.variants.get(name) {
+                return self.qualify_own(&format!("{en}::{name}"));
+            }
+            return name.to_string();
+        }
+        if self.decls.enums.contains(segs[0]) {
+            return self.qualify_own(name);
+        }
+        name.to_string()
+    }
+
+    fn rewrite_type_name(&self, name: &str) -> String {
+        if is_builtin_type_name(name) || self.is_type_param(name) {
+            return name.to_string();
+        }
+        if let Some(r) = self.import_qualified(name) {
+            return r;
+        }
+        let segs: Vec<&str> = name.split("::").collect();
+        if segs.len() == 1 {
+            if self.decls.types.contains(name) {
+                return self.qualify_own(name);
+            }
+            return name.to_string();
+        }
+        if self.decls.types.contains(segs[0]) {
+            return self.qualify_own(name);
+        }
+        name.to_string()
+    }
+
+    fn rewrite_module(&mut self, program: &mut Program) {
+        for f in &mut program.items {
+            self.rewrite_fn(f, true);
+        }
+        for s in &mut program.structs {
+            self.rewrite_struct(s);
+        }
+        for e in &mut program.enums {
+            self.rewrite_enum(e);
+        }
+        for t in &mut program.traits {
+            self.rewrite_trait(t);
+        }
+        for i in &mut program.impls {
+            self.rewrite_impl(i);
+        }
+    }
+
+    fn rewrite_type_params(&mut self, generics: &[ember_ast::GenericParam]) {
+        let mut names = HashSet::new();
+        for g in generics {
+            names.insert(g.name.clone());
+        }
+        self.type_params.push(names);
+    }
+
+    fn rewrite_generics(&mut self, generics: &mut [ember_ast::GenericParam]) {
+        for g in generics.iter_mut() {
+            for b in &mut g.bounds {
+                *b = self.rewrite_type_name(b);
+            }
+        }
+        // Push after rewriting bounds: a generic parameter is not in scope in
+        // its own bounds list, but is in the rest of the declaration.
+        self.rewrite_type_params(generics);
+    }
+
+    fn rewrite_fn(&mut self, f: &mut FnDecl, rename: bool) {
+        if rename {
+            f.name = self.qualify_own(&f.name);
+        }
+        self.rewrite_generics(&mut f.generics);
+        for p in &mut f.params {
+            self.rewrite_type_expr(&mut p.ty);
+        }
+        if let Some(r) = &mut f.ret {
+            self.rewrite_type_expr(r);
+        }
+        let saved = std::mem::replace(&mut self.locals, vec![HashSet::new()]);
+        for p in &f.params {
+            self.bind(&p.name);
+        }
+        self.rewrite_block(&mut f.body);
+        self.locals = saved;
+        self.type_params.pop();
+    }
+
+    fn rewrite_struct(&mut self, s: &mut StructDecl) {
+        s.name = self.qualify_own(&s.name);
+        self.rewrite_generics(&mut s.generics);
+        for f in &mut s.fields {
+            self.rewrite_type_expr(&mut f.ty);
+        }
+        self.type_params.pop();
+    }
+
+    fn rewrite_enum(&mut self, e: &mut EnumDecl) {
+        e.name = self.qualify_own(&e.name);
+        self.rewrite_generics(&mut e.generics);
+        for v in &mut e.variants {
+            for f in &mut v.fields {
+                self.rewrite_type_expr(f);
+            }
+        }
+        self.type_params.pop();
+    }
+
+    fn rewrite_trait(&mut self, t: &mut TraitDecl) {
+        t.name = self.qualify_own(&t.name);
+        for m in &mut t.methods {
+            for p in &mut m.params {
+                self.rewrite_type_expr(&mut p.ty);
+            }
+            if let Some(r) = &mut m.ret {
+                self.rewrite_type_expr(r);
+            }
+        }
+    }
+
+    fn rewrite_impl(&mut self, imp: &mut ImplDecl) {
+        if let Some(t) = &mut imp.trait_name {
+            *t = self.rewrite_type_name(t);
+        }
+        imp.type_name = self.rewrite_type_name(&imp.type_name);
+        for m in &mut imp.methods {
+            // Method names stay unprefixed: the type checker synthesizes
+            // `{type_name}::{method}` for them.
+            self.rewrite_fn(m, false);
+        }
+    }
+
+    fn rewrite_type_expr(&mut self, te: &mut TypeExpr) {
+        te.name = self.rewrite_type_name(&te.name);
+        for a in &mut te.args {
+            self.rewrite_type_expr(a);
+        }
+        if let Some(r) = &mut te.ret {
+            self.rewrite_type_expr(r);
+        }
+    }
+
+    fn rewrite_block(&mut self, block: &mut Block) {
+        self.push_scope();
+        for s in &mut block.stmts {
+            self.rewrite_stmt(s);
+        }
+        self.pop_scope();
+    }
+
+    fn rewrite_stmt(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::Let { name, ty, value, .. } => {
+                if let Some(t) = ty {
+                    self.rewrite_type_expr(t);
+                }
+                self.rewrite_expr(value);
+                self.bind(name);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    self.rewrite_expr(v);
+                }
+            }
+            Stmt::If(ifs) => self.rewrite_if(ifs),
+            Stmt::While { cond, body, .. } => {
+                self.rewrite_expr(cond);
+                self.rewrite_block(body);
+            }
+            Stmt::Match { scrutinee, arms, .. } => {
+                self.rewrite_expr(scrutinee);
+                for arm in arms {
+                    self.push_scope();
+                    self.rewrite_pattern(&mut arm.pattern);
+                    self.rewrite_block(&mut arm.body);
+                    self.pop_scope();
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                self.rewrite_expr(target);
+                self.rewrite_expr(value);
+            }
+            Stmt::Expr(e) => self.rewrite_expr(e),
+        }
+    }
+
+    fn rewrite_if(&mut self, ifs: &mut IfStmt) {
+        self.rewrite_expr(&mut ifs.cond);
+        self.rewrite_block(&mut ifs.then_block);
+        match &mut ifs.else_branch {
+            Some(ElseBranch::Block(b)) => self.rewrite_block(b),
+            Some(ElseBranch::If(nested)) => self.rewrite_if(nested),
+            None => {}
+        }
+    }
+
+    fn rewrite_pattern(&mut self, pat: &mut Pattern) {
+        match &mut pat.kind {
+            PatternKind::Wildcard => {}
+            PatternKind::Binding(name) => {
+                let name = name.clone();
+                self.bind(&name);
+            }
+            PatternKind::Variant { name, fields } => {
+                *name = self.rewrite_variant_name(name);
+                for f in fields {
+                    self.rewrite_pattern(f);
+                }
+            }
+        }
+    }
+
+    fn rewrite_expr(&mut self, expr: &mut Expr) {
+        match &mut expr.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) => {}
+            ExprKind::Var(name) => {
+                *name = self.rewrite_value_name(name);
+            }
+            ExprKind::Call { name, args, .. } => {
+                *name = self.rewrite_value_name(name);
+                for a in args {
+                    self.rewrite_expr(a);
+                }
+            }
+            ExprKind::Array(elems) => {
+                for e in elems {
+                    self.rewrite_expr(e);
+                }
+            }
+            ExprKind::StructLit { name, fields, .. } => {
+                *name = self.rewrite_type_name(name);
+                for f in fields {
+                    self.rewrite_expr(&mut f.value);
+                }
+            }
+            ExprKind::Field { base, .. } => self.rewrite_expr(base),
+            ExprKind::Index { base, index } => {
+                self.rewrite_expr(base);
+                self.rewrite_expr(index);
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.rewrite_expr(receiver);
+                for a in args {
+                    self.rewrite_expr(a);
+                }
+            }
+            ExprKind::Closure { params, ret, body } => {
+                for p in params.iter_mut() {
+                    self.rewrite_type_expr(&mut p.ty);
+                }
+                if let Some(r) = ret {
+                    self.rewrite_type_expr(r);
+                }
+                self.push_scope();
+                for p in params.iter() {
+                    self.bind(&p.name);
+                }
+                self.rewrite_block(body);
+                self.pop_scope();
+            }
+            ExprKind::Unary { operand, .. } => self.rewrite_expr(operand),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.rewrite_expr(lhs);
+                self.rewrite_expr(rhs);
+            }
+        }
+    }
+}
+
+fn is_builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Int" | "Float" | "Bool" | "String" | "Unit" | "Array" | "Fn" | "Channel" | "Task" | "Self"
+    )
 }
 
 fn run_rustc(rustc: &Path, source: &Path, output: &Path) -> Result<(), EmberError> {
