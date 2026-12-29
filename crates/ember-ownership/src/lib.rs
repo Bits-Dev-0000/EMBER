@@ -1,9 +1,10 @@
-//! Ownership analysis for Ember's mutable value semantics (MVS).
+﻿//! Ownership analysis for Ember's mutable value semantics (MVS).
 //!
-//! `String` is the only non-Copy type. Using a `String` local in a consuming
-//! position marks it moved; using it while moved is an error. `print` and
-//! comparisons borrow their operands instead, as does everything appearing in
-//! a borrow context (conditions, operands of comparisons and other operators).
+//! `String`, arrays, structs, enums and tasks are non-Copy. Using a non-Copy
+//! local in a consuming position marks it moved; using it while moved is an
+//! error. `print`, `print_debug`, `len`, `send`/`recv` channel handles,
+//! conditions, fields/index bases and anything wrapped in a borrow context are
+//! only observed. Closures capture by cloning, so capturing never moves.
 //!
 //! The analysis is flow-sensitive: branches merge moved sets (excluding paths
 //! that returned), loops iterate to a fixpoint, and assigning to a variable
@@ -35,9 +36,9 @@ struct State {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// The value is consumed: a `String` local is moved.
+    /// The value is consumed: a non-Copy local is moved.
     Move,
-    /// The value is only observed: a `String` local must still be live but
+    /// The value is only observed: a non-Copy local must still be live but
     /// stays live afterwards.
     Borrow,
 }
@@ -76,12 +77,58 @@ fn check_stmt(stmt: &TypedStmt, state: &mut State, diags: &mut Vec<Diagnostic>) 
             }
         }
         TypedStmt::While { cond, body, .. } => check_while(cond, body, state, diags),
+        TypedStmt::Match { scrutinee, arms, .. } => {
+            let dead = state.terminated;
+            check_expr(scrutinee, state, Mode::Borrow, diags);
+            let incoming = state.clone();
+            let mut merged: Option<State> = None;
+            for arm in arms {
+                let mut arm_state = incoming.clone();
+                bind_pattern(&arm.pattern, &mut arm_state);
+                check_block(&arm.body, &mut arm_state, diags);
+                merged = Some(match merged {
+                    None => arm_state,
+                    Some(prev) => merge(prev, arm_state),
+                });
+            }
+            *state = merged.unwrap_or(incoming);
+            if dead {
+                state.terminated = true;
+            }
+        }
         TypedStmt::Assign { target, value, .. } => {
-            check_expr(value, state, Mode::Move, diags);
-            // Assignment installs a fresh value, so the variable is live again.
-            state.moved.remove(target);
+            match target {
+                AssignTarget::Local { id, .. } => {
+                    check_expr(value, state, Mode::Move, diags);
+                    // Assignment installs a fresh value, so the variable is live again.
+                    state.moved.remove(id);
+                }
+                AssignTarget::Field { base, .. } => {
+                    check_expr(base, state, Mode::Borrow, diags);
+                    check_expr(value, state, Mode::Move, diags);
+                }
+                AssignTarget::Index { base, index } => {
+                    check_expr(base, state, Mode::Borrow, diags);
+                    check_expr(index, state, Mode::Borrow, diags);
+                    check_expr(value, state, Mode::Move, diags);
+                }
+            }
         }
         TypedStmt::Expr(e) => check_expr(e, state, Mode::Move, diags),
+    }
+}
+
+fn bind_pattern(pattern: &TypedPattern, state: &mut State) {
+    match &pattern.kind {
+        TypedPatternKind::Wildcard => {}
+        TypedPatternKind::Binding { id, .. } => {
+            state.moved.remove(id);
+        }
+        TypedPatternKind::Variant { fields, .. } => {
+            for field in fields {
+                bind_pattern(field, state);
+            }
+        }
     }
 }
 
@@ -161,12 +208,48 @@ fn consumes_strings(expr: &TypedExpr, mode: Mode) -> bool {
         && matches!(&expr.kind, TypedExprKind::Binary { op: BinOp::Add, .. })
 }
 
+/// Mark the root local of a place expression as moved (when the value read
+/// out of it is non-Copy).
+fn move_place_root(expr: &TypedExpr, state: &mut State) {
+    match &expr.kind {
+        TypedExprKind::Local { id, .. } => {
+            state.moved.insert(*id);
+        }
+        TypedExprKind::Field { base, .. } => move_place_root(base, state),
+        TypedExprKind::Index { base, .. } => move_place_root(base, state),
+        _ => {}
+    }
+}
+
+fn check_closure(
+    params: &[TypedParam],
+    body: &TypedBlock,
+    captures: &[TypedCapture],
+    state: &State,
+    span: Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    // Captures clone; the outer binding must merely still be live.
+    for cap in captures {
+        if state.moved.contains(&cap.id) {
+            moved_use(diags, &cap.name, span);
+        }
+    }
+    let mut inner = State::default();
+    for p in params {
+        inner.moved.remove(&p.id);
+    }
+    check_block(body, &mut inner, diags);
+}
+
 fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<Diagnostic>) {
     match &expr.kind {
         TypedExprKind::Int(_)
         | TypedExprKind::Float(_)
         | TypedExprKind::Str(_)
-        | TypedExprKind::Bool(_) => {}
+        | TypedExprKind::Bool(_)
+        | TypedExprKind::Unit
+        | TypedExprKind::FnRef(_) => {}
 
         TypedExprKind::Local { id, name } => {
             if state.moved.contains(id) {
@@ -176,9 +259,46 @@ fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<D
             }
         }
 
+        TypedExprKind::Closure { params, body, captures, .. } => {
+            check_closure(params, body, captures, state, expr.span, diags);
+        }
+
         TypedExprKind::Call { callee, args } => match callee {
-            // `print` only reads its argument.
-            Callee::Builtin(Builtin::Print) => {
+            // Read-only builtins borrow their arguments.
+            Callee::Builtin(Builtin::Print)
+            | Callee::Builtin(Builtin::PrintDebug)
+            | Callee::Builtin(Builtin::Len) => {
+                for arg in args {
+                    check_expr(arg, state, Mode::Borrow, diags);
+                }
+            }
+            // `push` borrows the array and moves the pushed element.
+            Callee::Builtin(Builtin::Push) => {
+                if let Some((first, rest)) = args.split_first() {
+                    check_expr(first, state, Mode::Borrow, diags);
+                    for arg in rest {
+                        check_expr(arg, state, Mode::Move, diags);
+                    }
+                }
+            }
+            // `spawn` moves the closure handle and every argument.
+            Callee::Builtin(Builtin::Spawn)
+            | Callee::Builtin(Builtin::Await)
+            | Callee::Builtin(Builtin::Channel) => {
+                for arg in args {
+                    check_expr(arg, state, Mode::Move, diags);
+                }
+            }
+            // `send` and `recv` borrow the channel; `send` moves the value.
+            Callee::Builtin(Builtin::Send) => {
+                if let Some((first, rest)) = args.split_first() {
+                    check_expr(first, state, Mode::Borrow, diags);
+                    for arg in rest {
+                        check_expr(arg, state, Mode::Move, diags);
+                    }
+                }
+            }
+            Callee::Builtin(Builtin::Recv) => {
                 for arg in args {
                     check_expr(arg, state, Mode::Borrow, diags);
                 }
@@ -189,7 +309,51 @@ fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<D
                     check_expr(arg, state, Mode::Move, diags);
                 }
             }
+            // Calling a closure local: the handle is Copy, arguments move.
+            Callee::Local { id, name } => {
+                if state.moved.contains(id) {
+                    moved_use(diags, name, expr.span);
+                }
+                for arg in args {
+                    check_expr(arg, state, Mode::Move, diags);
+                }
+            }
         },
+
+        TypedExprKind::Array(items) => {
+            for item in items {
+                check_expr(item, state, Mode::Move, diags);
+            }
+        }
+        TypedExprKind::StructLit { fields, .. } => {
+            for field in fields {
+                check_expr(&field.value, state, Mode::Move, diags);
+            }
+        }
+        TypedExprKind::EnumLit { fields, .. } => {
+            for field in fields {
+                check_expr(field, state, Mode::Move, diags);
+            }
+        }
+        // Field and index reads borrow the place; consuming a non-Copy value
+        // out of it moves the whole root binding.
+        TypedExprKind::Field { base, .. } => {
+            check_expr(base, state, Mode::Borrow, diags);
+            if mode == Mode::Move && !expr.ty.is_copy() {
+                move_place_root(base, state);
+            }
+        }
+        TypedExprKind::Index { base, index } => {
+            check_expr(base, state, Mode::Borrow, diags);
+            check_expr(index, state, Mode::Borrow, diags);
+            if mode == Mode::Move && !expr.ty.is_copy() {
+                move_place_root(base, state);
+            }
+        }
+        // A `Borrow` node clones the value; its inner expression is observed.
+        TypedExprKind::Borrow(inner) => {
+            check_expr(inner, state, Mode::Borrow, diags);
+        }
 
         TypedExprKind::Unary { operand, .. } => {
             check_expr(operand, state, Mode::Borrow, diags);
@@ -519,4 +683,193 @@ fn main() {
         )
         .unwrap();
     }
+
+    // ----- composite types, closures and concurrency ------------------------
+
+    #[test]
+    fn arrays_move_and_push_borrows_array_but_moves_element() {
+        assert_error(
+            r#"
+fn main() {
+    var xs = [1, 2]
+    let ys = xs
+    print(len(ys))
+    push(xs, 3)
 }
+"#,
+            "use of moved value `xs`",
+        );
+        assert_error(
+            r#"
+fn main() {
+    let s = "a"
+    var xs = ["x"]
+    push(xs, s)
+    print(s)
+}
+"#,
+            "use of moved value `s`",
+        );
+        check_src(
+            r#"
+fn main() {
+    var xs = [1]
+    push(xs, 2)
+    push(xs, 3)
+    xs[0] = 4
+    print(xs[0])
+}
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn structs_and_enums_are_non_copy() {
+        assert_error(
+            r#"
+struct P { x: Int, name: String }
+fn main() {
+    let p = P { x: 1, name: "a" }
+    let q = p
+    print(q.x)
+    print(p.x)
+}
+"#,
+            "use of moved value `p`",
+        );
+        assert_error(
+            r#"
+struct P { x: Int, name: String }
+fn main() {
+    let p = P { x: 1, name: "a" }
+    let n = p.name
+    print(n)
+    print(p.x)
+}
+"#,
+            "use of moved value `p`",
+        );
+        check_src(
+            r#"
+struct P { x: Int, name: String }
+fn main() {
+    var p = P { x: 1, name: "a" }
+    print(p.x)
+    p.x = 2
+    print(p.name)
+}
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn match_borrows_scrutinee_and_bindings_are_live() {
+        check_src(
+            r#"
+enum Opt { Some(String), None }
+fn main() {
+    let o = Some("hi")
+    match o {
+        Some(v) => {
+            print(v)
+        }
+        None => {}
+    }
+    match o {
+        Some(v) => {
+            print(v)
+        }
+        None => {}
+    }
+}
+"#,
+        )
+        .unwrap();
+        assert_error(
+            r#"
+enum Opt { Some(String), None }
+fn take(s: String) {}
+fn main() {
+    let o = Some("hi")
+    match o {
+        Some(v) => {
+            take(v)
+            take(v)
+        }
+        None => {}
+    }
+}
+"#,
+            "use of moved value `v`",
+        );
+    }
+
+    #[test]
+    fn closures_clone_captures_and_detect_moved_captures() {
+        check_src(
+            r#"
+fn main() {
+    let base = "b"
+    let f = || -> String {
+        return base + "!"
+    }
+    print(f())
+    print(base)
+}
+"#,
+        )
+        .unwrap();
+        assert_error(
+            r#"
+fn main() {
+    let base = "b"
+    let moved = base + "?"
+    let f = || -> String {
+        return base
+    }
+    print(moved)
+    print(f())
+}
+"#,
+            "use of moved value `base`",
+        );
+    }
+
+    #[test]
+    fn tasks_move_and_channels_are_copy_handles() {
+        assert_error(
+            r#"
+fn work(n: Int) -> Int {
+    return n * 2
+}
+fn main() {
+    let t = spawn(work, 21)
+    let u = t
+    print(await(u))
+    print(await(t))
+}
+"#,
+            "use of moved value `t`",
+        );
+        check_src(
+            r#"
+fn work(n: Int) -> Int {
+    return n * 2
+}
+fn main() {
+    let ch = channel()
+    let t = spawn(work, 21)
+    send(ch, 1)
+    send(ch, 2)
+    print(await(t))
+    print(recv(ch))
+    print(recv(ch))
+}
+"#,
+        )
+        .unwrap();
+    }
+}
+
