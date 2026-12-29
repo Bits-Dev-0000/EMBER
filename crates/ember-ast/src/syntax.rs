@@ -5,12 +5,25 @@ use crate::Span;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub items: Vec<FnDecl>,
+    pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
+    pub traits: Vec<TraitDecl>,
+    pub impls: Vec<ImplDecl>,
+    pub imports: Vec<ImportDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenericParam {
+    pub name: String,
+    pub bounds: Vec<String>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub name: String,
     pub name_span: Span,
+    pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
@@ -25,11 +38,89 @@ pub struct Param {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub generics: Vec<GenericParam>,
+    pub variants: Vec<VariantDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub fields: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub methods: Vec<TraitMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethod {
+    pub name: String,
+    pub name_span: Span,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplDecl {
+    pub trait_name: Option<String>,
+    pub trait_span: Option<Span>,
+    pub type_name: String,
+    pub type_span: Span,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportDecl {
+    /// Module name (`import math`) or file path (`import "a/b.emb"`).
+    pub path: String,
+    pub is_path: bool,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
 /// A type as written in source. Builtin names are resolved during type checking.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeExpr {
     pub name: String,
+    pub args: Vec<TypeExpr>,
+    pub ret: Option<Box<TypeExpr>>,
     pub span: Span,
+}
+
+impl TypeExpr {
+    pub fn plain(name: impl Into<String>, span: Span) -> Self {
+        TypeExpr { name: name.into(), args: Vec::new(), ret: None, span }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +149,11 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     Assign {
         target: Expr,
         value: Expr,
@@ -73,10 +169,31 @@ impl Stmt {
             Stmt::Return { span, .. } => *span,
             Stmt::If(if_stmt) => if_stmt.span,
             Stmt::While { span, .. } => *span,
+            Stmt::Match { span, .. } => *span,
             Stmt::Assign { span, .. } => *span,
             Stmt::Expr(expr) => expr.span,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternKind {
+    Wildcard,
+    Binding(String),
+    Variant { name: String, fields: Vec<Pattern> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +217,13 @@ pub struct Expr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct StructLitField {
+    pub name: String,
+    pub name_span: Span,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     Int(i64),
     Float(f64),
@@ -110,6 +234,32 @@ pub enum ExprKind {
         name: String,
         name_span: Span,
         args: Vec<Expr>,
+    },
+    Array(Vec<Expr>),
+    StructLit {
+        name: String,
+        name_span: Span,
+        fields: Vec<StructLitField>,
+    },
+    Field {
+        base: Box<Expr>,
+        name: String,
+        name_span: Span,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    MethodCall {
+        receiver: Box<Expr>,
+        name: String,
+        name_span: Span,
+        args: Vec<Expr>,
+    },
+    Closure {
+        params: Vec<Param>,
+        ret: Option<TypeExpr>,
+        body: Block,
     },
     Unary {
         op: UnaryOp,

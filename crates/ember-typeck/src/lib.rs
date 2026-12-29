@@ -1,74 +1,34 @@
 //! Type checking and Hindley–Milner-style inference for Ember.
 //!
-//! Function signatures are collected first so functions may call each other
-//! (and themselves) in any order. Each body is then checked with a small
-//! unification engine: fresh type variables are unified with operand and
-//! argument types, and every resolved expression is frozen into the typed IR.
+//! Function signatures, structs, enums, traits and impls are collected first
+//! so declarations may reference each other in any order. Function bodies are
+//! then checked with unification over the full [`Type`] language (composites,
+//! closures, channels, tasks). Inference variables never escape into the
+//! typed IR: a final pass replaces any remaining variable with `Int`.
+//!
+//! Generic functions are monomorphized on demand: each call substitutes its
+//! inferred concrete argument types into the function declaration, registers a
+//! synthetic concrete function, and queues it for checking. Generic structs
+//! and enums are instantiated the same way into the concrete registries.
+
+mod infer;
 
 use ember_ast::*;
-use std::collections::{HashMap, HashSet};
+use infer::Infer;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Type-check `program`, producing the typed IR or a list of diagnostics.
 pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
-    let mut diags: Vec<Diagnostic> = Vec::new();
-    let mut sigs: HashMap<String, FnSig> = HashMap::new();
-
-    for f in &program.items {
-        let mut params = Vec::new();
-        let mut seen = HashSet::new();
-        for p in &f.params {
-            if !seen.insert(p.name.as_str()) {
-                diags.push(diag(
-                    format!("duplicate parameter `{}` in function `{}`", p.name, f.name),
-                    p.span,
-                ));
-            }
-            params.push(resolve_type_expr(&p.ty, &mut diags));
-        }
-        let ret = match &f.ret {
-            Some(te) => resolve_type_expr(te, &mut diags),
-            None => Type::Unit,
-        };
-        if f.name == "print" {
-            diags.push(diag("cannot redefine builtin function `print`", f.name_span));
-        }
-        if sigs.contains_key(&f.name) {
-            diags.push(diag(format!("duplicate function `{}`", f.name), f.name_span));
-        } else {
-            sigs.insert(f.name.clone(), FnSig { params, ret });
-        }
-    }
-
-    match sigs.get("main") {
-        None => diags.push(Diagnostic::new("type", "missing `main` function", None)),
-        Some(sig) => {
-            let span = program
-                .items
-                .iter()
-                .find(|f| f.name == "main")
-                .map(|f| f.name_span)
-                .unwrap_or_default();
-            if !sig.params.is_empty() {
-                diags.push(diag("`main` must not take parameters", span));
-            }
-            if sig.ret != Type::Unit {
-                diags.push(diag(
-                    format!("`main` must return `Unit`, found `{}`", sig.ret),
-                    span,
-                ));
-            }
-        }
-    }
-
-    let mut fns = Vec::new();
-    for f in &program.items {
-        fns.push(check_fn(f, &sigs, &mut diags));
-    }
-
-    if diags.is_empty() {
-        Ok(TypedProgram { fns })
+    let mut c = Checker::new();
+    c.run(program);
+    if c.diags.is_empty() {
+        Ok(TypedProgram {
+            fns: c.fns,
+            structs: c.instantiated_structs.into_values().collect(),
+            enums: c.instantiated_enums.into_values().collect(),
+        })
     } else {
-        Err(diags)
+        Err(c.diags)
     }
 }
 
@@ -76,11 +36,15 @@ fn diag(message: impl Into<String>, span: Span) -> Diagnostic {
     Diagnostic::new("type", message, Some(span))
 }
 
-fn resolve_type_expr(te: &TypeExpr, diags: &mut Vec<Diagnostic>) -> Type {
-    Type::from_name(&te.name).unwrap_or_else(|| {
-        diags.push(diag(format!("unknown type `{}`", te.name), te.span));
-        Type::Unit
-    })
+fn is_builtin_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "print" | "print_debug" | "len" | "push" | "spawn" | "await" | "channel" | "send" | "recv"
+    )
+}
+
+fn is_builtin_trait(name: &str) -> bool {
+    matches!(name, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Eq" | "Ord")
 }
 
 #[derive(Clone)]
@@ -89,154 +53,618 @@ struct FnSig {
     ret: Type,
 }
 
-// ----- unification ---------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ty {
-    Int,
-    Float,
-    Bool,
-    String,
-    Unit,
-    Var(u32),
-}
-
-impl Ty {
-    fn from_type(t: Type) -> Ty {
-        match t {
-            Type::Int => Ty::Int,
-            Type::Float => Ty::Float,
-            Type::Bool => Ty::Bool,
-            Type::String => Ty::String,
-            Type::Unit => Ty::Unit,
-        }
-    }
-}
-
-#[derive(Default)]
-struct Infer {
-    /// Substitution table: `Some(t)` means variable `i` is bound to `t`.
-    vars: Vec<Option<Ty>>,
-}
-
-impl Infer {
-    fn fresh(&mut self) -> Ty {
-        let id = self.vars.len() as u32;
-        self.vars.push(None);
-        Ty::Var(id)
-    }
-
-    fn resolve(&self, t: Ty) -> Ty {
-        let mut cur = t;
-        while let Ty::Var(id) = cur {
-            match self.vars[id as usize] {
-                Some(next) => cur = next,
-                None => return cur,
-            }
-        }
-        cur
-    }
-
-    /// Unify two types. No occurs check is needed: types are flat (no
-    /// constructors), so a variable can only ever be bound to a concrete type
-    /// or another variable.
-    fn unify(&mut self, a: Ty, b: Ty) -> bool {
-        match (self.resolve(a), self.resolve(b)) {
-            (Ty::Var(x), Ty::Var(y)) if x == y => true,
-            (Ty::Var(x), t) => {
-                self.vars[x as usize] = Some(t);
-                true
-            }
-            (t, Ty::Var(y)) => {
-                self.vars[y as usize] = Some(t);
-                true
-            }
-            (x, y) => x == y,
-        }
-    }
-
-    /// Freeze a type into a concrete one. An unconstrained variable defaults
-    /// to `Int`.
-    fn concrete(&self, t: Ty) -> Type {
-        match self.resolve(t) {
-            Ty::Int => Type::Int,
-            Ty::Float => Type::Float,
-            Ty::Bool => Type::Bool,
-            Ty::String => Type::String,
-            Ty::Unit => Type::Unit,
-            Ty::Var(_) => Type::Int,
-        }
-    }
-}
-
-// ----- function bodies -----------------------------------------------------
-
+#[derive(Clone)]
 struct LocalInfo {
     id: LocalId,
-    ty: Ty,
+    name: String,
+    ty: Type,
     mutable: bool,
+    frame_depth: usize,
 }
 
-struct FnChecker<'a> {
-    sigs: &'a HashMap<String, FnSig>,
+struct CaptureFrame {
+    captures: Vec<TypedCapture>,
+    seen: HashSet<LocalId>,
+}
+
+struct Checker {
+    diags: Vec<Diagnostic>,
     infer: Infer,
+
+    structs_src: HashMap<String, StructDecl>,
+    enums_src: HashMap<String, EnumDecl>,
+    traits: HashSet<String>,
+
+    /// Signatures of concrete functions (top-level, impl methods, synthetic).
+    sigs: HashMap<String, FnSig>,
+    /// Uninstantiated generic function templates.
+    generic_fns: HashMap<String, FnDecl>,
+    /// Methods callable on a concrete receiver type.
+    methods: HashMap<(Type, String), String>,
+    queue: VecDeque<FnDecl>,
+    fn_self: HashMap<String, Type>,
+    fns: Vec<TypedFn>,
+
+    instantiated_structs: HashMap<String, TypedStruct>,
+    instantiated_enums: HashMap<String, TypedEnum>,
+    visiting: HashSet<String>,
+
+    // Per-function state.
     scopes: Vec<HashMap<String, LocalInfo>>,
-    diags: &'a mut Vec<Diagnostic>,
     next_id: LocalId,
-    ret_ty: Ty,
+    ret_ty: Type,
+    current_self: Option<Type>,
+    frames: Vec<CaptureFrame>,
 }
 
-fn check_fn(f: &FnDecl, sigs: &HashMap<String, FnSig>, diags: &mut Vec<Diagnostic>) -> TypedFn {
-    let sig = sigs
-        .get(&f.name)
-        .cloned()
-        .unwrap_or(FnSig { params: Vec::new(), ret: Type::Unit });
-    let mut fc = FnChecker {
-        sigs,
-        infer: Infer::default(),
-        scopes: vec![HashMap::new()],
-        diags,
-        next_id: 0,
-        ret_ty: Ty::from_type(sig.ret),
-    };
+impl Checker {
+    fn new() -> Self {
+        Checker {
+            diags: Vec::new(),
+            infer: Infer::default(),
+            structs_src: HashMap::new(),
+            enums_src: HashMap::new(),
+            traits: HashSet::new(),
+            sigs: HashMap::new(),
+            generic_fns: HashMap::new(),
+            methods: HashMap::new(),
+            queue: VecDeque::new(),
+            fn_self: HashMap::new(),
+            fns: Vec::new(),
+            instantiated_structs: HashMap::new(),
+            instantiated_enums: HashMap::new(),
+            visiting: HashSet::new(),
+            scopes: Vec::new(),
+            next_id: 0,
+            ret_ty: Type::Unit,
+            current_self: None,
+            frames: Vec::new(),
+        }
+    }
 
-    let mut params = Vec::new();
-    for (p, pty) in f.params.iter().zip(sig.params.iter().copied()) {
-        let id = fc.fresh_id();
-        fc.scopes[0].insert(
-            p.name.clone(),
-            LocalInfo { id, ty: Ty::from_type(pty), mutable: false },
+    fn run(&mut self, program: &Program) {
+        for s in &program.structs {
+            if self.structs_src.insert(s.name.clone(), s.clone()).is_some() {
+                self.diags.push(diag(format!("duplicate struct `{}`", s.name), s.name_span));
+            }
+        }
+        for e in &program.enums {
+            if self.enums_src.insert(e.name.clone(), e.clone()).is_some() {
+                self.diags.push(diag(format!("duplicate enum `{}`", e.name), e.name_span));
+            }
+        }
+        for t in &program.traits {
+            self.traits.insert(t.name.clone());
+        }
+
+        // Instantiate every declaration once with placeholder arguments. This
+        // validates field/variant types and detects recursive declarations even
+        // if they are never referenced by a function.
+        let all_structs: Vec<(String, usize)> = program
+            .structs
+            .iter()
+            .map(|s| (s.name.clone(), s.generics.len()))
+            .collect();
+        for (name, arity) in all_structs {
+            self.ensure_struct(&name, vec![Type::Int; arity], Span::default());
+        }
+        let all_enums: Vec<(String, usize)> = program
+            .enums
+            .iter()
+            .map(|e| (e.name.clone(), e.generics.len()))
+            .collect();
+        for (name, arity) in all_enums {
+            self.ensure_enum(&name, vec![Type::Int; arity], Span::default());
+        }
+
+        for f in &program.items {
+            if is_builtin_fn(&f.name) {
+                self.diags.push(diag(
+                    format!("cannot redefine builtin function `{}`", f.name),
+                    f.name_span,
+                ));
+            }
+            if self.generic_fns.contains_key(&f.name) || self.sigs.contains_key(&f.name) {
+                self.diags.push(diag(format!("duplicate function `{}`", f.name), f.name_span));
+                continue;
+            }
+            if !f.generics.is_empty() {
+                self.generic_fns.insert(f.name.clone(), f.clone());
+            } else {
+                let sig = self.signature_of(f, None);
+                self.sigs.insert(f.name.clone(), sig);
+                self.queue.push_back(f.clone());
+            }
+        }
+
+        for imp in &program.impls {
+            if let Some(tn) = &imp.trait_name {
+                if !self.traits.contains(tn) && !is_builtin_trait(tn) {
+                    self.diags.push(diag(
+                        format!("unknown trait `{tn}`"),
+                        imp.trait_span.unwrap_or(imp.span),
+                    ));
+                }
+            }
+            let target = self.resolve_type_expr(
+                &TypeExpr::plain(imp.type_name.clone(), imp.type_span),
+                &HashMap::new(),
+                None,
+            );
+            for m in &imp.methods {
+                if !m.generics.is_empty() {
+                    self.diags.push(diag(
+                        format!("generic method `{}` is not supported", m.name),
+                        m.name_span,
+                    ));
+                }
+                let synthetic = format!("{}::{}", imp.type_name, m.name);
+                self.methods
+                    .insert((target.clone(), m.name.clone()), synthetic.clone());
+                if self.sigs.contains_key(&synthetic) {
+                    self.diags.push(diag(
+                        format!("duplicate method `{}` on `{}`", m.name, imp.type_name),
+                        m.name_span,
+                    ));
+                    continue;
+                }
+                self.fn_self.insert(synthetic.clone(), target.clone());
+                let mut decl = m.clone();
+                decl.name = synthetic.clone();
+                decl.generics.clear();
+                let sig = self.signature_of(&decl, Some(target.clone()));
+                self.sigs.insert(synthetic, sig);
+                self.queue.push_back(decl);
+            }
+        }
+
+        match self.sigs.get("main") {
+            None => self.diags.push(Diagnostic::new("type", "missing `main` function", None)),
+            Some(sig) => {
+                let span = program
+                    .items
+                    .iter()
+                    .find(|f| f.name == "main")
+                    .map(|f| f.name_span)
+                    .unwrap_or_default();
+                if !sig.params.is_empty() {
+                    self.diags.push(diag("`main` must not take parameters", span));
+                }
+                if sig.ret != Type::Unit {
+                    self.diags.push(diag(
+                        format!("`main` must return `Unit`, found `{}`", sig.ret),
+                        span,
+                    ));
+                }
+            }
+        }
+
+        while let Some(decl) = self.queue.pop_front() {
+            let typed = self.check_fn(&decl);
+            self.fns.push(typed);
+        }
+
+        let used = {
+            let mut fin = Finalizer { infer: &self.infer, used: Vec::new() };
+            for f in &mut self.fns {
+                fin.finalize_fn(f);
+            }
+            fin.used
+        };
+        self.ensure_referenced(&used);
+        let infer = &self.infer;
+        for s in self.instantiated_structs.values_mut() {
+            for field in &mut s.fields {
+                field.ty = infer.concrete(&field.ty);
+            }
+        }
+        for e in self.instantiated_enums.values_mut() {
+            for v in &mut e.variants {
+                for field in &mut v.fields {
+                    *field = infer.concrete(field);
+                }
+            }
+        }
+    }
+
+    fn signature_of(&mut self, f: &FnDecl, self_ty: Option<Type>) -> FnSig {
+        let mut params = Vec::new();
+        let mut seen = HashSet::new();
+        for p in &f.params {
+            if !seen.insert(p.name.as_str()) {
+                self.diags.push(diag(
+                    format!("duplicate parameter `{}` in function `{}`", p.name, f.name),
+                    p.span,
+                ));
+            }
+            params.push(self.resolve_type_expr(&p.ty, &HashMap::new(), self_ty.clone()));
+        }
+        let ret = match &f.ret {
+            Some(te) => self.resolve_type_expr(te, &HashMap::new(), self_ty),
+            None => Type::Unit,
+        };
+        FnSig { params, ret }
+    }
+
+    // ----- types, structs and enums -----------------------------------------
+
+    fn resolve_type_expr(
+        &mut self,
+        te: &TypeExpr,
+        subst: &HashMap<String, Type>,
+        self_ty: Option<Type>,
+    ) -> Type {
+        if te.args.is_empty() {
+            if let Some(t) = subst.get(&te.name) {
+                return t.clone();
+            }
+        }
+        match te.name.as_str() {
+            "Array" => {
+                if te.args.len() == 1 {
+                    let elem = self.resolve_type_expr(&te.args[0], subst, self_ty);
+                    Type::Array(Box::new(elem))
+                } else {
+                    self.diags.push(diag("`Array` expects 1 type argument", te.span));
+                    Type::Array(Box::new(Type::Unit))
+                }
+            }
+            "Fn" => {
+                let params = te
+                    .args
+                    .iter()
+                    .map(|a| self.resolve_type_expr(a, subst, self_ty.clone()))
+                    .collect();
+                let ret = match &te.ret {
+                    Some(r) => self.resolve_type_expr(r, subst, self_ty),
+                    None => Type::Unit,
+                };
+                Type::Fn { params, ret: Box::new(ret) }
+            }
+            "Channel" | "Task" => {
+                let is_channel = te.name == "Channel";
+                if te.args.len() == 1 {
+                    let elem = self.resolve_type_expr(&te.args[0], subst, self_ty);
+                    if is_channel {
+                        Type::Channel(Box::new(elem))
+                    } else {
+                        Type::Task(Box::new(elem))
+                    }
+                } else {
+                    self.diags.push(diag(
+                        format!("`{}` expects 1 type argument", te.name),
+                        te.span,
+                    ));
+                    if is_channel {
+                        Type::Channel(Box::new(Type::Unit))
+                    } else {
+                        Type::Task(Box::new(Type::Unit))
+                    }
+                }
+            }
+            "Self" => match self_ty {
+                Some(t) => t,
+                None => {
+                    self.diags.push(diag("unknown type `Self`", te.span));
+                    Type::Unit
+                }
+            },
+            name => {
+                if let Some(t) = Type::from_name(name) {
+                    return t;
+                }
+                if self.structs_src.contains_key(name) {
+                    let args = te
+                        .args
+                        .iter()
+                        .map(|a| self.resolve_type_expr(a, subst, self_ty.clone()))
+                        .collect();
+                    return self.ensure_struct(name, args, te.span);
+                }
+                if self.enums_src.contains_key(name) {
+                    let args = te
+                        .args
+                        .iter()
+                        .map(|a| self.resolve_type_expr(a, subst, self_ty.clone()))
+                        .collect();
+                    return self.ensure_enum(name, args, te.span);
+                }
+                self.diags.push(diag(format!("unknown type `{name}`"), te.span));
+                Type::Unit
+            }
+        }
+    }
+
+    fn ensure_struct(&mut self, name: &str, args: Vec<Type>, span: Span) -> Type {
+        let Some(decl) = self.structs_src.get(name).cloned() else {
+            self.diags.push(diag(format!("unknown type `{name}`"), span));
+            return Type::Unit;
+        };
+        if decl.generics.len() != args.len() {
+            self.diags.push(diag(
+                format!(
+                    "struct `{name}` expects {} type argument{}, found {}",
+                    decl.generics.len(),
+                    if decl.generics.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
+                span,
+            ));
+            return Type::Struct(name.to_string(), args);
+        }
+        let ty = Type::Struct(name.to_string(), args.clone());
+        // Never register a generic instantiation whose arguments are still
+        // inference variables: the mangled name would wrongly treat them as
+        // `Int`. The finalization pass instantiates all concrete uses.
+        if args.iter().any(has_type_var) {
+            return ty;
+        }
+        let mname = ty.mangled_name();
+        if self.instantiated_structs.contains_key(&mname) {
+            return ty;
+        }
+        if !self.visiting.insert(mname.clone()) {
+            self.diags.push(diag(
+                format!("recursive struct `{name}` is not supported"),
+                span,
+            ));
+            return ty;
+        }
+        let subst: HashMap<String, Type> = decl
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .zip(args.iter().cloned())
+            .collect();
+        let mut fields = Vec::new();
+        for f in &decl.fields {
+            let fty = self.resolve_type_expr(&f.ty, &subst, None);
+            fields.push(TypedField { name: f.name.clone(), ty: fty });
+        }
+        self.visiting.remove(&mname);
+        self.instantiated_structs
+            .insert(mname.clone(), TypedStruct { name: mname, fields });
+        ty
+    }
+
+    fn ensure_enum(&mut self, name: &str, args: Vec<Type>, span: Span) -> Type {
+        let Some(decl) = self.enums_src.get(name).cloned() else {
+            self.diags.push(diag(format!("unknown type `{name}`"), span));
+            return Type::Unit;
+        };
+        if decl.generics.len() != args.len() {
+            self.diags.push(diag(
+                format!(
+                    "enum `{name}` expects {} type argument{}, found {}",
+                    decl.generics.len(),
+                    if decl.generics.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
+                span,
+            ));
+            return Type::Enum(name.to_string(), args);
+        }
+        let ty = Type::Enum(name.to_string(), args.clone());
+        if args.iter().any(has_type_var) {
+            return ty;
+        }
+        let mname = ty.mangled_name();
+        if self.instantiated_enums.contains_key(&mname) {
+            return ty;
+        }
+        if !self.visiting.insert(mname.clone()) {
+            self.diags.push(diag(
+                format!("recursive enum `{name}` is not supported"),
+                span,
+            ));
+            return ty;
+        }
+        let subst: HashMap<String, Type> = decl
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .zip(args.iter().cloned())
+            .collect();
+        let mut variants = Vec::new();
+        for v in &decl.variants {
+            let mut fields = Vec::new();
+            for ft in &v.fields {
+                fields.push(self.resolve_type_expr(ft, &subst, None));
+            }
+            variants.push(TypedVariant { name: v.name.clone(), fields });
+        }
+        self.visiting.remove(&mname);
+        self.instantiated_enums
+            .insert(mname.clone(), TypedEnum { name: mname, variants });
+        ty
+    }
+
+    // ----- generic function instantiation -----------------------------------
+
+    fn register_concrete(&mut self, decl: FnDecl, self_ty: Option<Type>) {
+        let sig = self.signature_of(&decl, self_ty.clone());
+        if let Some(t) = &self_ty {
+            self.fn_self.insert(decl.name.clone(), t.clone());
+        }
+        self.sigs.insert(decl.name.clone(), sig);
+        self.queue.push_back(decl);
+    }
+
+    fn instantiate_generic(
+        &mut self,
+        template: &FnDecl,
+        args: &[TypedExpr],
+        span: Span,
+    ) -> (String, Type) {
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        let mut vars: Vec<(String, Type)> = Vec::new();
+        for g in &template.generics {
+            let v = self.infer.fresh();
+            subst.insert(g.name.clone(), v.clone());
+            vars.push((g.name.clone(), v));
+        }
+        let mut param_tys = Vec::new();
+        for p in &template.params {
+            param_tys.push(self.resolve_type_expr(&p.ty, &subst, None));
+        }
+        let ret_ty = match &template.ret {
+            Some(te) => self.resolve_type_expr(te, &subst, None),
+            None => Type::Unit,
+        };
+        if args.len() != param_tys.len() {
+            self.diags.push(diag(
+                format!(
+                    "function `{}` expects {} argument{}, found {}",
+                    template.name,
+                    param_tys.len(),
+                    if param_tys.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        for (i, (arg, param)) in args.iter().zip(param_tys.iter()).enumerate() {
+            let found = arg.ty.clone();
+            if !self.infer.unify(param, &found) {
+                self.diags.push(diag(
+                    format!(
+                        "mismatched types in argument {} of `{}`: expected `{}`, found `{}`",
+                        i + 1,
+                        template.name,
+                        self.infer.concrete(param),
+                        self.infer.concrete(&found)
+                    ),
+                    arg.span,
+                ));
+            }
+        }
+        let concrete_args: Vec<Type> =
+            vars.iter().map(|(_, v)| self.infer.concrete(v)).collect();
+        let ret = self.infer.concrete(&ret_ty);
+        let mut name = template.name.clone();
+        for a in &concrete_args {
+            name.push_str("__");
+            name.push_str(&a.mangled_name());
+        }
+        if !self.sigs.contains_key(&name) {
+            let map: HashMap<String, Type> = vars
+                .iter()
+                .map(|(n, _)| n.clone())
+                .zip(concrete_args.iter().cloned())
+                .collect();
+            let mut decl = template.clone();
+            decl.name = name.clone();
+            decl.generics.clear();
+            for p in &mut decl.params {
+                p.ty = subst_type_expr(&p.ty, &map);
+            }
+            if let Some(r) = &mut decl.ret {
+                *r = subst_type_expr(r, &map);
+            }
+            decl.body = subst_block(&decl.body, &map);
+            self.register_concrete(decl, None);
+        }
+        (name, ret)
+    }
+
+    /// Find the enum and variant for a (possibly qualified) variant name.
+    fn find_variant(&self, name: &str) -> Option<(String, String)> {
+        if let Some((e, v)) = name.rsplit_once("::") {
+            let decl = self.enums_src.get(e)?;
+            if decl.variants.iter().any(|x| x.name == v) {
+                return Some((e.to_string(), v.to_string()));
+            }
+            return None;
+        }
+        let mut found = None;
+        for decl in self.enums_src.values() {
+            if decl.variants.iter().any(|x| x.name == name) {
+                if found.is_some() {
+                    // Ambiguous unqualified variant; keep the first.
+                    break;
+                }
+                found = Some((decl.name.clone(), name.to_string()));
+            }
+        }
+        found
+    }
+
+    fn construct_variant(
+        &mut self,
+        enum_name: &str,
+        variant: &str,
+        args: Vec<TypedExpr>,
+        span: Span,
+    ) -> TypedExpr {
+        let decl = self.enums_src.get(enum_name).cloned().unwrap();
+        let mut subst: HashMap<String, Type> = HashMap::new();
+        let mut vars: Vec<(String, Type)> = Vec::new();
+        for g in &decl.generics {
+            let v = self.infer.fresh();
+            subst.insert(g.name.clone(), v.clone());
+            vars.push((g.name.clone(), v));
+        }
+        let vdecl = decl.variants.iter().find(|v| v.name == variant).cloned().unwrap();
+        let field_tys: Vec<Type> = vdecl
+            .fields
+            .iter()
+            .map(|ft| self.resolve_type_expr(ft, &subst, None))
+            .collect();
+        if args.len() != field_tys.len() {
+            self.diags.push(diag(
+                format!(
+                    "enum variant `{enum_name}::{variant}` expects {} argument{}, found {}",
+                    field_tys.len(),
+                    if field_tys.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        for (i, (arg, expected)) in args.iter().zip(field_tys.iter()).enumerate() {
+            let found = arg.ty.clone();
+            if !self.infer.unify(expected, &found) {
+                self.diags.push(diag(
+                    format!(
+                        "mismatched types in argument {} of `{enum_name}::{variant}`: expected `{}`, found `{}`",
+                        i + 1,
+                        self.infer.concrete(expected),
+                        self.infer.concrete(&found)
+                    ),
+                    arg.span,
+                ));
+            }
+        }
+        let enum_ty = Type::Enum(
+            enum_name.to_string(),
+            vars.iter().map(|(_, v)| v.clone()).collect(),
         );
-        params.push(TypedParam { id, name: p.name.clone(), ty: pty, span: p.span });
+        TypedExpr {
+            kind: TypedExprKind::EnumLit {
+                // Rewritten to the concrete mangled name during finalization.
+                enum_name: enum_name.to_string(),
+                variant: variant.to_string(),
+                fields: args,
+            },
+            ty: enum_ty,
+            span,
+        }
     }
 
-    let body = fc.check_block(&f.body);
-    if sig.ret != Type::Unit && !block_returns(&f.body) {
-        fc.diags.push(diag(
-            format!(
-                "function `{}` with return type `{}` may finish without returning a value",
-                f.name, sig.ret
-            ),
-            f.span,
-        ));
-    }
+    // ----- function bodies --------------------------------------------------
 
-    TypedFn { name: f.name.clone(), span: f.span, params, ret: sig.ret, body }
-}
-
-impl<'a> FnChecker<'a> {
     fn fresh_id(&mut self) -> LocalId {
         let id = self.next_id;
         self.next_id += 1;
         id
     }
 
-    fn lookup(&self, name: &str) -> Option<&LocalInfo> {
-        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    fn lookup(&self, name: &str) -> Option<LocalInfo> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name)).cloned()
     }
 
-    fn expr(&self, kind: TypedExprKind, ty: Ty, span: Span) -> TypedExpr {
-        TypedExpr { kind, ty: self.infer.concrete(ty), span }
+    fn typed(&self, kind: TypedExprKind, ty: Type, span: Span) -> TypedExpr {
+        TypedExpr { kind, ty, span }
     }
 
     fn poison(&self, span: Span) -> TypedExpr {
@@ -245,6 +673,62 @@ impl<'a> FnChecker<'a> {
             ty: Type::Unit,
             span,
         }
+    }
+
+    /// Record that a local is used inside every enclosing closure frame that
+    /// does not already capture it.
+    fn note_use(&mut self, info: &LocalInfo) {
+        for frame in self.frames.iter_mut().skip(info.frame_depth) {
+            if frame.seen.insert(info.id) {
+                frame.captures.push(TypedCapture {
+                    id: info.id,
+                    name: info.name.clone(),
+                    ty: info.ty.clone(),
+                });
+            }
+        }
+    }
+
+    fn check_fn(&mut self, f: &FnDecl) -> TypedFn {
+        let sig = self
+            .sigs
+            .get(&f.name)
+            .cloned()
+            .unwrap_or(FnSig { params: Vec::new(), ret: Type::Unit });
+        self.scopes = vec![HashMap::new()];
+        self.next_id = 0;
+        self.ret_ty = sig.ret.clone();
+        self.current_self = self.fn_self.get(&f.name).cloned();
+        self.frames.clear();
+
+        let mut params = Vec::new();
+        for (p, pty) in f.params.iter().zip(sig.params.iter()) {
+            let id = self.fresh_id();
+            self.scopes[0].insert(
+                p.name.clone(),
+                LocalInfo {
+                    id,
+                    name: p.name.clone(),
+                    ty: pty.clone(),
+                    mutable: false,
+                    frame_depth: 0,
+                },
+            );
+            params.push(TypedParam { id, name: p.name.clone(), ty: pty.clone(), span: p.span });
+        }
+
+        let body = self.check_block(&f.body);
+        let ret_concrete = self.infer.concrete(&self.ret_ty);
+        if ret_concrete != Type::Unit && !block_returns(&f.body) {
+            self.diags.push(diag(
+                format!(
+                    "function `{}` with return type `{}` may finish without returning a value",
+                    f.name, ret_concrete
+                ),
+                f.span,
+            ));
+        }
+        TypedFn { name: f.name.clone(), span: f.span, params, ret: sig.ret, body }
     }
 
     fn check_block(&mut self, block: &Block) -> TypedBlock {
@@ -258,47 +742,50 @@ impl<'a> FnChecker<'a> {
         match stmt {
             Stmt::Let { mutable, name, ty, value, span, .. } => {
                 let value = self.check_expr(value);
-                let value_ty = Ty::from_type(value.ty);
-                let mut binding_ty = value_ty;
+                let value_ty = value.ty.clone();
+                let mut binding_ty = value_ty.clone();
                 if let Some(te) = ty {
-                    match Type::from_name(&te.name) {
-                        Some(t) => {
-                            let declared = Ty::from_type(t);
-                            if !self.infer.unify(declared, value_ty) {
-                                self.diags.push(diag(
-                                    format!(
-                                        "mismatched types in `let {name}`: expected `{}`, found `{}`",
-                                        self.infer.concrete(declared),
-                                        self.infer.concrete(value_ty)
-                                    ),
-                                    *span,
-                                ));
-                            }
-                            binding_ty = declared;
+                    let before = self.diags.len();
+                    let declared =
+                        self.resolve_type_expr(te, &HashMap::new(), self.current_self.clone());
+                    if self.diags.len() == before {
+                        if !self.infer.unify(&declared, &value_ty) {
+                            self.diags.push(diag(
+                                format!(
+                                    "mismatched types in `let {name}`: expected `{}`, found `{}`",
+                                    self.infer.concrete(&declared),
+                                    self.infer.concrete(&value_ty)
+                                ),
+                                *span,
+                            ));
                         }
-                        None => {
-                            self.diags.push(diag(format!("unknown type `{}`", te.name), te.span))
-                        }
+                        binding_ty = declared;
                     }
                 }
-                let concrete = self.infer.concrete(binding_ty);
                 let id = self.fresh_id();
                 self.scopes.last_mut().unwrap().insert(
                     name.clone(),
-                    LocalInfo { id, ty: Ty::from_type(concrete), mutable: *mutable },
+                    LocalInfo {
+                        id,
+                        name: name.clone(),
+                        ty: binding_ty,
+                        mutable: *mutable,
+                        frame_depth: self.frames.len(),
+                    },
                 );
                 TypedStmt::Let { id, name: name.clone(), mutable: *mutable, value, span: *span }
             }
 
             Stmt::Return { value, span } => {
                 let value = value.as_ref().map(|v| self.check_expr(v));
-                let found = value.as_ref().map(|e| Ty::from_type(e.ty)).unwrap_or(Ty::Unit);
-                if !self.infer.unify(self.ret_ty, found) {
+                let found = value.as_ref().map(|e| e.ty.clone()).unwrap_or(Type::Unit);
+                let expected = self.ret_ty.clone();
+                if !self.infer.unify(&expected, &found) {
                     self.diags.push(diag(
                         format!(
                             "mismatched types in return: expected `{}`, found `{}`",
-                            self.infer.concrete(self.ret_ty),
-                            self.infer.concrete(found)
+                            self.infer.concrete(&expected),
+                            self.infer.concrete(&found)
                         ),
                         *span,
                     ));
@@ -310,59 +797,38 @@ impl<'a> FnChecker<'a> {
 
             Stmt::While { cond, body, span } => {
                 let cond = self.check_expr(cond);
-                self.expect_bool(Ty::from_type(cond.ty), cond.span, "`while` condition");
+                self.expect_bool(cond.ty.clone(), cond.span, "`while` condition");
                 let body = self.check_block(body);
                 TypedStmt::While { cond, body, span: *span }
             }
 
+            Stmt::Match { scrutinee, arms, span } => {
+                let scrutinee = self.check_expr(scrutinee);
+                let scrut_ty = scrutinee.ty.clone();
+                let mut typed_arms = Vec::new();
+                for arm in arms {
+                    self.scopes.push(HashMap::new());
+                    let pattern = self.check_pattern(&arm.pattern, &scrut_ty);
+                    let body = self.check_block(&arm.body);
+                    self.scopes.pop();
+                    typed_arms.push(TypedMatchArm { pattern, body, span: arm.span });
+                }
+                TypedStmt::Match { scrutinee, arms: typed_arms, span: *span }
+            }
+
             Stmt::Assign { target, value, span } => {
                 let value = self.check_expr(value);
-                let value_ty = Ty::from_type(value.ty);
-                let name = match &target.kind {
-                    ExprKind::Var(name) => name.clone(),
-                    _ => {
-                        self.diags.push(diag(
-                            "invalid assignment target: only variables can be assigned",
-                            target.span,
-                        ));
-                        return TypedStmt::Expr(self.poison(*span));
-                    }
-                };
-                let Some(info) = self.lookup(&name) else {
-                    self.diags.push(diag(
-                        format!("undefined variable `{name}`"),
-                        target.span,
-                    ));
-                    return TypedStmt::Expr(self.poison(*span));
-                };
-                let info = LocalInfo { id: info.id, ty: info.ty, mutable: info.mutable };
-                if !info.mutable {
-                    self.diags.push(diag(
-                        format!("cannot assign to immutable variable `{name}`; declare it with `var`"),
-                        target.span,
-                    ));
-                }
-                if !self.infer.unify(info.ty, value_ty) {
-                    self.diags.push(diag(
-                        format!(
-                            "mismatched types in assignment to `{name}`: expected `{}`, found `{}`",
-                            self.infer.concrete(info.ty),
-                            self.infer.concrete(value_ty)
-                        ),
-                        *span,
-                    ));
-                }
-                TypedStmt::Assign { target: info.id, name, value, span: *span }
+                self.check_assign(target, value, *span)
             }
 
             Stmt::Expr(expr) => TypedStmt::Expr(self.check_expr(expr)),
         }
     }
 
-    fn expect_bool(&mut self, ty: Ty, span: Span, what: &str) {
-        if !self.infer.unify(ty, Ty::Bool) {
+    fn expect_bool(&mut self, ty: Type, span: Span, what: &str) {
+        if !self.infer.unify(&ty, &Type::Bool) {
             self.diags.push(diag(
-                format!("{what} must be `Bool`, found `{}`", self.infer.concrete(ty)),
+                format!("{what} must be `Bool`, found `{}`", self.infer.concrete(&ty)),
                 span,
             ));
         }
@@ -370,7 +836,7 @@ impl<'a> FnChecker<'a> {
 
     fn check_if(&mut self, if_stmt: &IfStmt) -> TypedIf {
         let cond = self.check_expr(&if_stmt.cond);
-        self.expect_bool(Ty::from_type(cond.ty), cond.span, "`if` condition");
+        self.expect_bool(cond.ty.clone(), cond.span, "`if` condition");
         let then_block = self.check_block(&if_stmt.then_block);
         let else_branch = if_stmt.else_branch.as_ref().map(|branch| match branch {
             ElseBranch::Block(block) => TypedElse::Block(self.check_block(block)),
@@ -379,218 +845,1303 @@ impl<'a> FnChecker<'a> {
         TypedIf { cond, then_block, else_branch, span: if_stmt.span }
     }
 
+    fn check_pattern(&mut self, pat: &Pattern, expected: &Type) -> TypedPattern {
+        match &pat.kind {
+            PatternKind::Wildcard => TypedPattern {
+                kind: TypedPatternKind::Wildcard,
+                ty: expected.clone(),
+                span: pat.span,
+            },
+            PatternKind::Binding(name) => {
+                let id = self.fresh_id();
+                self.scopes.last_mut().unwrap().insert(
+                    name.clone(),
+                    LocalInfo {
+                        id,
+                        name: name.clone(),
+                        ty: expected.clone(),
+                        mutable: false,
+                        frame_depth: self.frames.len(),
+                    },
+                );
+                TypedPattern {
+                    kind: TypedPatternKind::Binding { id, name: name.clone() },
+                    ty: expected.clone(),
+                    span: pat.span,
+                }
+            }
+            PatternKind::Variant { name, fields } => {
+                let Some((enum_name, variant)) = self.find_variant(name) else {
+                    self.diags.push(diag(
+                        format!("unknown enum variant `{name}`"),
+                        pat.span,
+                    ));
+                    return TypedPattern {
+                        kind: TypedPatternKind::Wildcard,
+                        ty: expected.clone(),
+                        span: pat.span,
+                    };
+                };
+                let decl = self.enums_src.get(&enum_name).cloned().unwrap();
+                let mut subst: HashMap<String, Type> = HashMap::new();
+                let mut vars = Vec::new();
+                for g in &decl.generics {
+                    let v = self.infer.fresh();
+                    subst.insert(g.name.clone(), v.clone());
+                    vars.push(v);
+                }
+                let vdecl =
+                    decl.variants.iter().find(|v| v.name == variant).cloned().unwrap();
+                let field_tys: Vec<Type> = vdecl
+                    .fields
+                    .iter()
+                    .map(|ft| self.resolve_type_expr(ft, &subst, None))
+                    .collect();
+                if fields.len() != field_tys.len() {
+                    self.diags.push(diag(
+                        format!(
+                            "enum variant `{enum_name}::{variant}` expects {} argument{}, found {}",
+                            field_tys.len(),
+                            if field_tys.len() == 1 { "" } else { "s" },
+                            fields.len()
+                        ),
+                        pat.span,
+                    ));
+                }
+                let found_ty = Type::Enum(enum_name.clone(), vars);
+                if !self.infer.unify(expected, &found_ty) {
+                    self.diags.push(diag(
+                        format!(
+                            "mismatched types in match pattern: expected `{}`, found `{}`",
+                            self.infer.concrete(expected),
+                            self.infer.concrete(&found_ty)
+                        ),
+                        pat.span,
+                    ));
+                }
+                let typed_fields: Vec<TypedPattern> = fields
+                    .iter()
+                    .zip(field_tys.iter())
+                    .map(|(p, t)| self.check_pattern(p, t))
+                    .collect();
+                TypedPattern {
+                    kind: TypedPatternKind::Variant {
+                        enum_name,
+                        variant,
+                        fields: typed_fields,
+                    },
+                    ty: found_ty,
+                    span: pat.span,
+                }
+            }
+        }
+    }
+
+    fn check_assign(&mut self, target: &Expr, value: TypedExpr, span: Span) -> TypedStmt {
+        if let ExprKind::Var(name) = &target.kind {
+            let Some(info) = self.lookup(name) else {
+                self.diags.push(diag(format!("undefined variable `{name}`"), target.span));
+                return TypedStmt::Expr(self.poison(span));
+            };
+            self.note_use(&info);
+            if info.frame_depth < self.frames.len() {
+                self.diags
+                    .push(diag(format!("cannot assign to captured variable `{name}`"), target.span));
+            } else if !info.mutable {
+                self.diags.push(diag(
+                    format!("cannot assign to immutable variable `{name}`; declare it with `var`"),
+                    target.span,
+                ));
+            }
+            if !self.infer.unify(&info.ty, &value.ty) {
+                self.diags.push(diag(
+                    format!(
+                        "mismatched types in assignment to `{name}`: expected `{}`, found `{}`",
+                        self.infer.concrete(&info.ty),
+                        self.infer.concrete(&value.ty)
+                    ),
+                    span,
+                ));
+            }
+            return TypedStmt::Assign {
+                target: AssignTarget::Local { id: info.id, name: name.clone() },
+                value,
+                span,
+            };
+        }
+
+        let Some(root) = place_root_name_expr(target) else {
+            self.diags.push(diag(
+                "invalid assignment target: only variables, fields and indices can be assigned",
+                target.span,
+            ));
+            return TypedStmt::Expr(self.poison(span));
+        };
+        if let Some(info) = self.lookup(&root) {
+            self.note_use(&info);
+            if info.frame_depth < self.frames.len() {
+                self.diags
+                    .push(diag(format!("cannot assign to captured variable `{root}`"), target.span));
+            } else if !info.mutable {
+                self.diags.push(diag(
+                    format!("cannot assign to immutable variable `{root}`; declare it with `var`"),
+                    target.span,
+                ));
+            }
+        }
+
+        match &target.kind {
+            ExprKind::Field { base, name, name_span } => {
+                let base_typed = self.check_expr(base);
+                let base_ty = self.infer.resolve(&base_typed.ty);
+                let field_ty = match &base_ty {
+                    Type::Struct(sname, args) => {
+                        self.struct_field_type(sname, args, name, *name_span)
+                    }
+                    _ => {
+                        self.diags.push(diag(
+                            format!(
+                                "cannot access field `{name}` on type `{}`",
+                                self.infer.concrete(&base_typed.ty)
+                            ),
+                            *name_span,
+                        ));
+                        None
+                    }
+                };
+                if let Some(fty) = field_ty {
+                    if !self.infer.unify(&fty, &value.ty) {
+                        self.diags.push(diag(
+                            format!(
+                                "mismatched types in assignment to `{name}`: expected `{}`, found `{}`",
+                                self.infer.concrete(&fty),
+                                self.infer.concrete(&value.ty)
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                TypedStmt::Assign {
+                    target: AssignTarget::Field { base: Box::new(base_typed), name: name.clone() },
+                    value,
+                    span,
+                }
+            }
+            ExprKind::Index { base, index } => {
+                let base_typed = self.check_expr(base);
+                let index_typed = self.check_expr(index);
+                let base_ty = self.infer.resolve(&base_typed.ty);
+                let element = match &base_ty {
+                    Type::Array(e) => Some((**e).clone()),
+                    Type::Var(_) => {
+                        let e = self.infer.fresh();
+                        self.infer.unify(&base_typed.ty, &Type::Array(Box::new(e.clone())));
+                        Some(e)
+                    }
+                    _ => {
+                        self.diags.push(diag(
+                            format!(
+                                "cannot index type `{}`",
+                                self.infer.concrete(&base_typed.ty)
+                            ),
+                            target.span,
+                        ));
+                        None
+                    }
+                };
+                if !self.infer.unify(&index_typed.ty, &Type::Int) {
+                    self.diags.push(diag(
+                        format!(
+                            "array index must be `Int`, found `{}`",
+                            self.infer.concrete(&index_typed.ty)
+                        ),
+                        index_typed.span,
+                    ));
+                }
+                if let Some(elem) = element {
+                    if !self.infer.unify(&elem, &value.ty) {
+                        self.diags.push(diag(
+                            format!(
+                                "mismatched types in array assignment: expected `{}`, found `{}`",
+                                self.infer.concrete(&elem),
+                                self.infer.concrete(&value.ty)
+                            ),
+                            span,
+                        ));
+                    }
+                }
+                TypedStmt::Assign {
+                    target: AssignTarget::Index {
+                        base: Box::new(base_typed),
+                        index: Box::new(index_typed),
+                    },
+                    value,
+                    span,
+                }
+            }
+            _ => {
+                self.diags.push(diag(
+                    "invalid assignment target: only variables, fields and indices can be assigned",
+                    target.span,
+                ));
+                TypedStmt::Expr(self.poison(span))
+            }
+        }
+    }
+
+    fn struct_field_type(
+        &mut self,
+        sname: &str,
+        args: &[Type],
+        field: &str,
+        span: Span,
+    ) -> Option<Type> {
+        let Some(decl) = self.structs_src.get(sname).cloned() else {
+            self.diags.push(diag(format!("unknown type `{sname}`"), span));
+            return None;
+        };
+        let Some(fdecl) = decl.fields.iter().find(|f| f.name == field).cloned() else {
+            self.diags
+                .push(diag(format!("no field `{field}` on struct `{sname}`"), span));
+            return None;
+        };
+        let subst: HashMap<String, Type> = decl
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .zip(args.iter().cloned())
+            .collect();
+        Some(self.resolve_type_expr(&fdecl.ty, &subst, None))
+    }
+
     fn check_expr(&mut self, expr: &Expr) -> TypedExpr {
         let span = expr.span;
         match &expr.kind {
-            ExprKind::Int(v) => self.expr(TypedExprKind::Int(*v), Ty::Int, span),
-            ExprKind::Float(v) => self.expr(TypedExprKind::Float(*v), Ty::Float, span),
-            ExprKind::Str(v) => self.expr(TypedExprKind::Str(v.clone()), Ty::String, span),
-            ExprKind::Bool(v) => self.expr(TypedExprKind::Bool(*v), Ty::Bool, span),
+            ExprKind::Int(v) => self.typed(TypedExprKind::Int(*v), Type::Int, span),
+            ExprKind::Float(v) => self.typed(TypedExprKind::Float(*v), Type::Float, span),
+            ExprKind::Str(v) => self.typed(TypedExprKind::Str(v.clone()), Type::String, span),
+            ExprKind::Bool(v) => self.typed(TypedExprKind::Bool(*v), Type::Bool, span),
 
-            ExprKind::Var(name) => match self.lookup(name) {
-                Some(info) => {
-                    let (id, ty) = (info.id, info.ty);
-                    self.expr(
-                        TypedExprKind::Local { id, name: name.clone() },
-                        ty,
+            ExprKind::Var(name) => {
+                if let Some(info) = self.lookup(name) {
+                    self.note_use(&info);
+                    return self.typed(
+                        TypedExprKind::Local { id: info.id, name: name.clone() },
+                        info.ty.clone(),
                         span,
-                    )
+                    );
                 }
-                None => {
-                    self.diags.push(diag(format!("undefined variable `{name}`"), span));
-                    self.poison(span)
+                if let Some(sig) = self.sigs.get(name).cloned() {
+                    return self.typed(
+                        TypedExprKind::FnRef(name.clone()),
+                        Type::Fn { params: sig.params, ret: Box::new(sig.ret) },
+                        span,
+                    );
                 }
-            },
+                if self.generic_fns.contains_key(name) {
+                    self.diags.push(diag(
+                        format!("generic function `{name}` cannot be used as a value"),
+                        span,
+                    ));
+                    return self.poison(span);
+                }
+                if let Some((enum_name, variant)) = self.find_variant(name) {
+                    return self.construct_variant(&enum_name, &variant, Vec::new(), span);
+                }
+                self.diags.push(diag(format!("undefined variable `{name}`"), span));
+                self.poison(span)
+            }
 
             ExprKind::Call { name, name_span, args } => {
                 self.check_call(name, *name_span, args, span)
             }
 
-            ExprKind::Unary { op, operand } => {
-                let operand = self.check_expr(operand);
-                let operand_ty = Ty::from_type(operand.ty);
-                let result = match op {
-                    UnaryOp::Neg => {
-                        if !matches!(operand_ty, Ty::Int | Ty::Float) {
-                            self.diags.push(diag(
-                                format!(
-                                    "unary `-` expects `Int` or `Float`, found `{}`",
-                                    self.infer.concrete(operand_ty)
-                                ),
-                                span,
-                            ));
-                        }
-                        operand_ty
+            ExprKind::Array(elems) => {
+                let typed: Vec<TypedExpr> = elems.iter().map(|e| self.check_expr(e)).collect();
+                let elem = self.infer.fresh();
+                for e in &typed {
+                    if !self.infer.unify(&elem, &e.ty) {
+                        self.diags.push(diag(
+                            format!(
+                                "mismatched types in array element: expected `{}`, found `{}`",
+                                self.infer.concrete(&elem),
+                                self.infer.concrete(&e.ty)
+                            ),
+                            e.span,
+                        ));
                     }
-                    UnaryOp::Not => {
-                        self.expect_bool(operand_ty, span, "operand of `!`");
-                        Ty::Bool
+                }
+                self.typed(TypedExprKind::Array(typed), Type::Array(Box::new(elem)), span)
+            }
+
+            ExprKind::StructLit { name, name_span, fields } => {
+                let mut typed_fields: Vec<(String, Span, TypedExpr)> = Vec::new();
+                for f in fields {
+                    let v = self.check_expr(&f.value);
+                    typed_fields.push((f.name.clone(), f.name_span, v));
+                }
+                let Some(decl) = self.structs_src.get(name).cloned() else {
+                    self.diags
+                        .push(diag(format!("unknown struct `{name}`"), *name_span));
+                    return self.poison(span);
+                };
+                let mut subst: HashMap<String, Type> = HashMap::new();
+                let mut vars = Vec::new();
+                for g in &decl.generics {
+                    let v = self.infer.fresh();
+                    subst.insert(g.name.clone(), v.clone());
+                    vars.push(v);
+                }
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut init = Vec::new();
+                for (fname, fspan, fval) in typed_fields {
+                    if !seen.insert(fname.clone()) {
+                        self.diags
+                            .push(diag(format!("duplicate field `{fname}`"), fspan));
+                        continue;
+                    }
+                    let Some(fdecl) = decl.fields.iter().find(|f| f.name == fname) else {
+                        self.diags.push(diag(
+                            format!("no field `{fname}` on struct `{name}`"),
+                            fspan,
+                        ));
+                        continue;
+                    };
+                    let expected = self.resolve_type_expr(&fdecl.ty, &subst, None);
+                    if !self.infer.unify(&expected, &fval.ty) {
+                        self.diags.push(diag(
+                            format!(
+                                "mismatched types in field `{fname}` of `{name}`: expected `{}`, found `{}`",
+                                self.infer.concrete(&expected),
+                                self.infer.concrete(&fval.ty)
+                            ),
+                            fval.span,
+                        ));
+                    }
+                    init.push(TypedFieldInit { name: fname, value: fval });
+                }
+                for fdecl in &decl.fields {
+                    if !seen.contains(&fdecl.name) {
+                        self.diags.push(diag(
+                            format!(
+                                "missing field `{}` in struct literal of `{name}`",
+                                fdecl.name
+                            ),
+                            *name_span,
+                        ));
+                    }
+                }
+                let ty = Type::Struct(name.clone(), vars);
+                self.typed(
+                    TypedExprKind::StructLit { name: name.clone(), fields: init },
+                    ty,
+                    span,
+                )
+            }
+
+            ExprKind::Field { base, name, name_span } => {
+                let base_typed = self.check_expr(base);
+                let base_ty = self.infer.resolve(&base_typed.ty);
+                let ty = match &base_ty {
+                    Type::Struct(sname, args) => {
+                        self.struct_field_type(sname, args, name, *name_span).unwrap_or(Type::Unit)
+                    }
+                    _ => {
+                        self.diags.push(diag(
+                            format!(
+                                "cannot access field `{name}` on type `{}`",
+                                self.infer.concrete(&base_typed.ty)
+                            ),
+                            *name_span,
+                        ));
+                        Type::Unit
                     }
                 };
-                self.expr(
+                self.typed(
+                    TypedExprKind::Field { base: Box::new(base_typed), name: name.clone() },
+                    ty,
+                    span,
+                )
+            }
+
+            ExprKind::Index { base, index } => {
+                let base_typed = self.check_expr(base);
+                let index_typed = self.check_expr(index);
+                let base_ty = self.infer.resolve(&base_typed.ty);
+                let elem = match &base_ty {
+                    Type::Array(e) => (**e).clone(),
+                    Type::Var(_) => {
+                        let e = self.infer.fresh();
+                        self.infer.unify(&base_typed.ty, &Type::Array(Box::new(e.clone())));
+                        e
+                    }
+                    _ => {
+                        self.diags.push(diag(
+                            format!(
+                                "cannot index type `{}`",
+                                self.infer.concrete(&base_typed.ty)
+                            ),
+                            span,
+                        ));
+                        Type::Unit
+                    }
+                };
+                if !self.infer.unify(&index_typed.ty, &Type::Int) {
+                    self.diags.push(diag(
+                        format!(
+                            "array index must be `Int`, found `{}`",
+                            self.infer.concrete(&index_typed.ty)
+                        ),
+                        index_typed.span,
+                    ));
+                }
+                self.typed(
+                    TypedExprKind::Index {
+                        base: Box::new(base_typed),
+                        index: Box::new(index_typed),
+                    },
+                    elem,
+                    span,
+                )
+            }
+
+            ExprKind::MethodCall { receiver, name, name_span, args } => {
+                let receiver = self.check_expr(receiver);
+                let typed_args: Vec<TypedExpr> =
+                    args.iter().map(|a| self.check_expr(a)).collect();
+                let recv_ty = self.infer.concrete(&receiver.ty);
+                let Some(method_name) =
+                    self.methods.get(&(recv_ty.clone(), name.clone())).cloned()
+                else {
+                    self.diags.push(diag(
+                        format!("no method `{name}` for type `{}`", recv_ty.name()),
+                        *name_span,
+                    ));
+                    return self.poison(span);
+                };
+                let Some(sig) = self.sigs.get(&method_name).cloned() else {
+                    return self.poison(span);
+                };
+                let expected_argc = sig.params.len().saturating_sub(1);
+                if typed_args.len() != expected_argc {
+                    self.diags.push(diag(
+                        format!(
+                            "method `{name}` expects {} argument{}, found {}",
+                            expected_argc,
+                            if expected_argc == 1 { "" } else { "s" },
+                            typed_args.len()
+                        ),
+                        span,
+                    ));
+                }
+                if let Some(first) = sig.params.first() {
+                    if !self.infer.unify(first, &receiver.ty) {
+                        self.diags.push(diag(
+                            format!(
+                                "mismatched types in receiver of `{name}`: expected `{}`, found `{}`",
+                                self.infer.concrete(first),
+                                self.infer.concrete(&receiver.ty)
+                            ),
+                            receiver.span,
+                        ));
+                    }
+                }
+                for (i, (arg, param)) in
+                    typed_args.iter().zip(sig.params.iter().skip(1)).enumerate()
+                {
+                    if !self.infer.unify(param, &arg.ty) {
+                        self.diags.push(diag(
+                            format!(
+                                "mismatched types in argument {} of `{name}`: expected `{}`, found `{}`",
+                                i + 1,
+                                self.infer.concrete(param),
+                                self.infer.concrete(&arg.ty)
+                            ),
+                            arg.span,
+                        ));
+                    }
+                }
+                let recv_span = receiver.span;
+                let recv_ty_clone = receiver.ty.clone();
+                let borrow = TypedExpr {
+                    kind: TypedExprKind::Borrow(Box::new(receiver)),
+                    ty: recv_ty_clone,
+                    span: recv_span,
+                };
+                let mut call_args = vec![borrow];
+                call_args.extend(typed_args);
+                self.typed(
+                    TypedExprKind::Call {
+                        callee: Callee::User(method_name),
+                        args: call_args,
+                    },
+                    sig.ret,
+                    span,
+                )
+            }
+
+            ExprKind::Closure { params, ret, body } => {
+                self.check_closure(params, ret, body, span)
+            }
+
+            ExprKind::Unary { op, operand } => {
+                let operand = self.check_expr(operand);
+                let result = match op {
+                    UnaryOp::Neg => {
+                        let operand_ty = self.infer.resolve(&operand.ty);
+                        match &operand_ty {
+                            Type::Int | Type::Float => operand_ty,
+                            Type::Var(_) => {
+                                self.infer.unify(&operand.ty, &Type::Int);
+                                Type::Int
+                            }
+                            _ => {
+                                self.diags.push(diag(
+                                    format!(
+                                        "unary `-` expects `Int` or `Float`, found `{}`",
+                                        self.infer.concrete(&operand.ty)
+                                    ),
+                                    span,
+                                ));
+                                operand_ty
+                            }
+                        }
+                    }
+                    UnaryOp::Not => {
+                        let ty = operand.ty.clone();
+                        self.expect_bool(ty, span, "operand of `!`");
+                        Type::Bool
+                    }
+                };
+                self.typed(
                     TypedExprKind::Unary { op: *op, operand: Box::new(operand) },
                     result,
                     span,
                 )
             }
 
-            ExprKind::Binary { op, lhs, rhs } => {
-                let lhs = self.check_expr(lhs);
-                let rhs = self.check_expr(rhs);
-                let lt = Ty::from_type(lhs.ty);
-                let rt = Ty::from_type(rhs.ty);
-
-                // Both operands share one fresh type variable.
-                let operand = self.infer.fresh();
-                let unified = self.infer.unify(operand, lt) && self.infer.unify(operand, rt);
-                let operand_ty = self.infer.resolve(operand);
-                let sym = op.symbol();
-                let mismatch = |this: &FnChecker<'_>| {
-                    diag(
-                        format!(
-                            "mismatched operand types for `{sym}`: `{}` and `{}`",
-                            this.infer.concrete(lt),
-                            this.infer.concrete(rt)
-                        ),
-                        span,
-                    )
-                };
-                let not_defined = |this: &FnChecker<'_>| {
-                    diag(
-                        format!(
-                            "operator `{sym}` is not defined for `{}`",
-                            this.infer.concrete(operand_ty)
-                        ),
-                        span,
-                    )
-                };
-
-                let result = match op {
-                    BinOp::And | BinOp::Or => {
-                        if !unified {
-                            self.diags.push(mismatch(self));
-                        } else if operand_ty != Ty::Bool {
-                            self.diags.push(not_defined(self));
-                        }
-                        Ty::Bool
-                    }
-                    BinOp::Eq | BinOp::Ne => {
-                        if !unified {
-                            self.diags.push(mismatch(self));
-                        }
-                        Ty::Bool
-                    }
-                    BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
-                        if !unified {
-                            self.diags.push(mismatch(self));
-                        } else if !matches!(operand_ty, Ty::Int | Ty::Float | Ty::String) {
-                            self.diags.push(not_defined(self));
-                        }
-                        Ty::Bool
-                    }
-                    BinOp::Add => {
-                        if !unified {
-                            self.diags.push(mismatch(self));
-                        } else if !matches!(operand_ty, Ty::Int | Ty::Float | Ty::String) {
-                            self.diags.push(not_defined(self));
-                        }
-                        operand_ty
-                    }
-                    BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                        if !unified {
-                            self.diags.push(mismatch(self));
-                        } else if !matches!(operand_ty, Ty::Int | Ty::Float) {
-                            self.diags.push(not_defined(self));
-                        }
-                        operand_ty
-                    }
-                    BinOp::Rem => {
-                        if !unified {
-                            self.diags.push(mismatch(self));
-                        } else if operand_ty != Ty::Int {
-                            self.diags.push(not_defined(self));
-                        }
-                        operand_ty
-                    }
-                };
-
-                self.expr(
-                    TypedExprKind::Binary {
-                        op: *op,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                    },
-                    result,
-                    span,
-                )
-            }
+            ExprKind::Binary { op, lhs, rhs } => self.check_binary(*op, lhs, rhs, span),
         }
     }
 
-    fn check_call(&mut self, name: &str, name_span: Span, args: &[Expr], span: Span) -> TypedExpr {
-        let args: Vec<TypedExpr> = args.iter().map(|a| self.check_expr(a)).collect();
+    fn check_binary(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr, span: Span) -> TypedExpr {
+        let lhs = self.check_expr(lhs);
+        let rhs = self.check_expr(rhs);
+        let lt = lhs.ty.clone();
+        let rt = rhs.ty.clone();
 
-        if name == "print" {
-            if args.len() != 1 {
-                self.diags.push(diag(
-                    format!("`print` expects 1 argument, found {}", args.len()),
-                    span,
-                ));
-            } else if args[0].ty == Type::Unit {
-                self.diags.push(diag(
-                    "`print` cannot print a `Unit` value",
-                    args[0].span,
-                ));
-            }
-            return self.expr(
-                TypedExprKind::Call { callee: Callee::Builtin(Builtin::Print), args },
-                Ty::Unit,
+        let operand = self.infer.fresh();
+        let unified = self.infer.unify(&operand, &lt) && self.infer.unify(&operand, &rt);
+        let operand_ty = self.infer.resolve(&operand);
+        let sym = op.symbol();
+        let is_comparison = matches!(
+            op,
+            BinOp::And
+                | BinOp::Or
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Gt
+                | BinOp::Le
+                | BinOp::Ge
+        );
+        if !unified {
+            self.diags.push(diag(
+                format!(
+                    "mismatched operand types for `{sym}`: `{}` and `{}`",
+                    self.infer.concrete(&lt),
+                    self.infer.concrete(&rt)
+                ),
+                span,
+            ));
+            let result = if is_comparison { Type::Bool } else { operand_ty };
+            return self.typed(
+                TypedExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+                result,
                 span,
             );
         }
 
-        let Some(sig) = self.sigs.get(name).cloned() else {
-            self.diags.push(diag(format!("undefined function `{name}`"), name_span));
-            return TypedExpr {
-                kind: TypedExprKind::Call { callee: Callee::User(name.to_string()), args },
-                ty: Type::Unit,
-                span,
-            };
-        };
+        if let Some(method) = overload_method_name(op) {
+            if !has_type_var(&operand_ty) {
+                if let Some(overloaded) =
+                    self.try_overloaded_binary(op, &operand_ty, method, &lhs, &rhs, span)
+                {
+                    return overloaded;
+                }
+            }
+        }
 
-        if args.len() != sig.params.len() {
+        let not_defined = |concrete: Type| {
+            diag(
+                format!("operator `{sym}` is not defined for `{}`", concrete.name()),
+                span,
+            )
+        };
+        let result = match op {
+            BinOp::And | BinOp::Or => {
+                if operand_ty != Type::Bool {
+                    self.diags.push(not_defined(self.infer.concrete(&operand_ty)));
+                }
+                Type::Bool
+            }
+            BinOp::Eq | BinOp::Ne => Type::Bool,
+            BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                if !matches!(operand_ty, Type::Int | Type::Float | Type::String) {
+                    self.diags.push(not_defined(self.infer.concrete(&operand_ty)));
+                }
+                Type::Bool
+            }
+            BinOp::Add => {
+                if !matches!(operand_ty, Type::Int | Type::Float | Type::String) {
+                    self.diags.push(not_defined(self.infer.concrete(&operand_ty)));
+                }
+                operand_ty
+            }
+            BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                if !matches!(operand_ty, Type::Int | Type::Float) {
+                    self.diags.push(not_defined(self.infer.concrete(&operand_ty)));
+                }
+                operand_ty
+            }
+            BinOp::Rem => {
+                if operand_ty != Type::Int {
+                    self.diags.push(not_defined(self.infer.concrete(&operand_ty)));
+                }
+                operand_ty
+            }
+        };
+        self.typed(
+            TypedExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) },
+            result,
+            span,
+        )
+    }
+
+    fn try_overloaded_binary(
+        &mut self,
+        op: BinOp,
+        operand_ty: &Type,
+        method: &str,
+        lhs: &TypedExpr,
+        rhs: &TypedExpr,
+        span: Span,
+    ) -> Option<TypedExpr> {
+        let method_name = self.methods.get(&(operand_ty.clone(), method.to_string())).cloned()?;
+        let sig = self.sigs.get(&method_name).cloned()?;
+        let is_cmp = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge
+        );
+        if sig.params.len() != 2 {
             self.diags.push(diag(
                 format!(
-                    "function `{name}` expects {} argument{}, found {}",
-                    sig.params.len(),
-                    if sig.params.len() == 1 { "" } else { "s" },
-                    args.len()
+                    "operator `{}` method `{method}` expects 2 parameters, found {}",
+                    op.symbol(),
+                    sig.params.len()
+                ),
+                span,
+            ));
+            return Some(self.poison(span));
+        }
+        self.infer.unify(&sig.params[0], &lhs.ty);
+        self.infer.unify(&sig.params[1], &rhs.ty);
+        if is_cmp && !self.infer.unify(&sig.ret, &Type::Bool) {
+            self.diags.push(diag(
+                format!(
+                    "operator `{}` method `{method}` must return `Bool`, found `{}`",
+                    op.symbol(),
+                    self.infer.concrete(&sig.ret)
                 ),
                 span,
             ));
         }
-        for (i, (arg, param_ty)) in args.iter().zip(sig.params.iter()).enumerate() {
-            let expected = Ty::from_type(*param_ty);
-            let found = Ty::from_type(arg.ty);
-            if !self.infer.unify(expected, found) {
-                self.diags.push(diag(
-                    format!(
-                        "mismatched types in argument {} of `{name}`: expected `{}`, found `{}`",
-                        i + 1,
-                        self.infer.concrete(expected),
-                        self.infer.concrete(found)
-                    ),
-                    arg.span,
-                ));
+        let swap = matches!(op, BinOp::Gt | BinOp::Le);
+        let borrow = |e: &TypedExpr| TypedExpr {
+            kind: TypedExprKind::Borrow(Box::new(e.clone())),
+            ty: e.ty.clone(),
+            span: e.span,
+        };
+        let (a, b) = if swap { (borrow(rhs), borrow(lhs)) } else { (borrow(lhs), borrow(rhs)) };
+        let call = TypedExpr {
+            kind: TypedExprKind::Call {
+                callee: Callee::User(method_name),
+                args: vec![a, b],
+            },
+            ty: sig.ret.clone(),
+            span,
+        };
+        let result = if is_cmp {
+            let call = TypedExpr { ty: Type::Bool, ..call };
+            if matches!(op, BinOp::Ne | BinOp::Le | BinOp::Ge) {
+                TypedExpr {
+                    kind: TypedExprKind::Unary { op: UnaryOp::Not, operand: Box::new(call) },
+                    ty: Type::Bool,
+                    span,
+                }
+            } else {
+                call
             }
+        } else {
+            call
+        };
+        Some(result)
+    }
+
+    fn check_call(&mut self, name: &str, name_span: Span, args: &[Expr], span: Span) -> TypedExpr {
+        let typed_args: Vec<TypedExpr> = args.iter().map(|a| self.check_expr(a)).collect();
+
+        if let Some(builtin) = builtin_of(name) {
+            return self.check_builtin(name, builtin, typed_args, span);
         }
 
-        self.expr(
-            TypedExprKind::Call { callee: Callee::User(name.to_string()), args },
-            Ty::from_type(sig.ret),
+        if let Some(info) = self.lookup(name) {
+            self.note_use(&info);
+            let mut params: Vec<Type> = Vec::new();
+            let mut ret = Type::Unit;
+            let mut ok = true;
+            match self.infer.resolve(&info.ty) {
+                Type::Fn { params: ps, ret: r } => {
+                    params = ps;
+                    ret = *r;
+                }
+                Type::Var(_) => {
+                    let ps: Vec<Type> =
+                        (0..typed_args.len()).map(|_| self.infer.fresh()).collect();
+                    let r = self.infer.fresh();
+                    let fnty =
+                        Type::Fn { params: ps.clone(), ret: Box::new(r.clone()) };
+                    if self.infer.unify(&info.ty, &fnty) {
+                        params = ps;
+                        ret = r;
+                    } else {
+                        ok = false;
+                    }
+                }
+                other => {
+                    self.diags.push(diag(
+                        format!(
+                            "`{name}` is not a function (found `{}`)",
+                            self.infer.concrete(&other)
+                        ),
+                        name_span,
+                    ));
+                    ok = false;
+                }
+            }
+            if ok {
+                if typed_args.len() != params.len() {
+                    self.diags.push(diag(
+                        format!(
+                            "function `{name}` expects {} argument{}, found {}",
+                            params.len(),
+                            if params.len() == 1 { "" } else { "s" },
+                            typed_args.len()
+                        ),
+                        span,
+                    ));
+                }
+                for (i, (arg, param)) in typed_args.iter().zip(params.iter()).enumerate() {
+                    if !self.infer.unify(param, &arg.ty) {
+                        self.diags.push(diag(
+                            format!(
+                                "mismatched types in argument {} of `{name}`: expected `{}`, found `{}`",
+                                i + 1,
+                                self.infer.concrete(param),
+                                self.infer.concrete(&arg.ty)
+                            ),
+                            arg.span,
+                        ));
+                    }
+                }
+            }
+            let result_ty = if ok { ret } else { Type::Unit };
+            return self.typed(
+                TypedExprKind::Call {
+                    callee: Callee::Local { id: info.id, name: name.to_string() },
+                    args: typed_args,
+                },
+                result_ty,
+                span,
+            );
+        }
+
+        if let Some(sig) = self.sigs.get(name).cloned() {
+            if typed_args.len() != sig.params.len() {
+                self.diags.push(diag(
+                    format!(
+                        "function `{name}` expects {} argument{}, found {}",
+                        sig.params.len(),
+                        if sig.params.len() == 1 { "" } else { "s" },
+                        typed_args.len()
+                    ),
+                    span,
+                ));
+            }
+            for (i, (arg, param)) in typed_args.iter().zip(sig.params.iter()).enumerate() {
+                if !self.infer.unify(param, &arg.ty) {
+                    self.diags.push(diag(
+                        format!(
+                            "mismatched types in argument {} of `{name}`: expected `{}`, found `{}`",
+                            i + 1,
+                            self.infer.concrete(param),
+                            self.infer.concrete(&arg.ty)
+                        ),
+                        arg.span,
+                    ));
+                }
+            }
+            return self.typed(
+                TypedExprKind::Call { callee: Callee::User(name.to_string()), args: typed_args },
+                sig.ret,
+                span,
+            );
+        }
+
+        if let Some(template) = self.generic_fns.get(name).cloned() {
+            let (mangled, ret) = self.instantiate_generic(&template, &typed_args, span);
+            return self.typed(
+                TypedExprKind::Call { callee: Callee::User(mangled), args: typed_args },
+                ret,
+                span,
+            );
+        }
+
+        if let Some((enum_name, variant)) = self.find_variant(name) {
+            return self.construct_variant(&enum_name, &variant, typed_args, span);
+        }
+
+        self.diags.push(diag(format!("undefined function `{name}`"), name_span));
+        TypedExpr {
+            kind: TypedExprKind::Call {
+                callee: Callee::User(name.to_string()),
+                args: typed_args,
+            },
+            ty: Type::Unit,
+            span,
+        }
+    }
+
+    fn check_builtin(
+        &mut self,
+        name: &str,
+        builtin: Builtin,
+        args: Vec<TypedExpr>,
+        span: Span,
+    ) -> TypedExpr {
+        let n = args.len();
+        let result = match builtin {
+            Builtin::Print | Builtin::PrintDebug => {
+                if n != 1 {
+                    self.diags.push(diag(
+                        format!("`{name}` expects 1 argument, found {n}"),
+                        span,
+                    ));
+                } else if self.infer.concrete(&args[0].ty) == Type::Unit {
+                    self.diags
+                        .push(diag(format!("`{name}` cannot print a `Unit` value"), args[0].span));
+                }
+                Type::Unit
+            }
+            Builtin::Len => {
+                if n != 1 {
+                    self.diags
+                        .push(diag(format!("`len` expects 1 argument, found {n}"), span));
+                } else {
+                    match self.infer.resolve(&args[0].ty) {
+                        Type::Array(_) | Type::String => {}
+                        Type::Var(_) => {
+                            let e = self.infer.fresh();
+                            self.infer.unify(&args[0].ty, &Type::Array(Box::new(e)));
+                        }
+                        _ => {
+                            self.diags.push(diag(
+                                format!(
+                                    "`len` expects an array or string, found `{}`",
+                                    self.infer.concrete(&args[0].ty)
+                                ),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                }
+                Type::Int
+            }
+            Builtin::Push => {
+                if n != 2 {
+                    self.diags
+                        .push(diag(format!("`push` expects 2 arguments, found {n}"), span));
+                    Type::Unit
+                } else {
+                    match place_root_name(&args[0].kind) {
+                        None => {
+                            self.diags.push(diag(
+                                "`push` expects a variable as its first argument",
+                                span,
+                            ));
+                        }
+                        Some(root) => {
+                            if let Some(info) = self.lookup(&root) {
+                                if info.frame_depth < self.frames.len() {
+                                    self.diags.push(diag(
+                                        format!("cannot push to captured variable `{root}`"),
+                                        span,
+                                    ));
+                                } else if !info.mutable {
+                                    self.diags.push(diag(
+                                        format!(
+                                            "cannot push to immutable variable `{root}`; declare it with `var`"
+                                        ),
+                                        span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let elem = match self.infer.resolve(&args[0].ty) {
+                        Type::Array(e) => Some(*e),
+                        Type::Var(_) => {
+                            let e = self.infer.fresh();
+                            self.infer.unify(&args[0].ty, &Type::Array(Box::new(e.clone())));
+                            Some(e)
+                        }
+                        _ => {
+                            self.diags.push(diag(
+                                format!(
+                                    "`push` expects an array as its first argument, found `{}`",
+                                    self.infer.concrete(&args[0].ty)
+                                ),
+                                args[0].span,
+                            ));
+                            None
+                        }
+                    };
+                    if let Some(e) = elem {
+                        if !self.infer.unify(&e, &args[1].ty) {
+                            self.diags.push(diag(
+                                format!(
+                                    "mismatched types in `push`: expected `{}`, found `{}`",
+                                    self.infer.concrete(&e),
+                                    self.infer.concrete(&args[1].ty)
+                                ),
+                                args[1].span,
+                            ));
+                        }
+                    }
+                    Type::Unit
+                }
+            }
+            Builtin::Spawn => {
+                if n == 0 {
+                    self.diags.push(diag(
+                        "`spawn` expects at least 1 argument, found 0",
+                        span,
+                    ));
+                    Type::Unit
+                } else {
+                    let fn_ty = match self.infer.resolve(&args[0].ty) {
+                        Type::Fn { params, ret } => Some((params, *ret)),
+                        Type::Var(_) => {
+                            let params: Vec<Type> =
+                                (0..n - 1).map(|_| self.infer.fresh()).collect();
+                            let ret = self.infer.fresh();
+                            let fnty = Type::Fn {
+                                params: params.clone(),
+                                ret: Box::new(ret.clone()),
+                            };
+                            self.infer.unify(&args[0].ty, &fnty);
+                            Some((params, ret))
+                        }
+                        _ => {
+                            self.diags.push(diag(
+                                format!(
+                                    "`spawn` expects a function as its first argument, found `{}`",
+                                    self.infer.concrete(&args[0].ty)
+                                ),
+                                args[0].span,
+                            ));
+                            None
+                        }
+                    };
+                    match fn_ty {
+                        Some((params, ret)) => {
+                            let found = n - 1;
+                            if found != params.len() {
+                                self.diags.push(diag(
+                                    format!(
+                                        "function passed to `spawn` expects {} argument{}, found {}",
+                                        params.len(),
+                                        if params.len() == 1 { "" } else { "s" },
+                                        found
+                                    ),
+                                    span,
+                                ));
+                            }
+                            for (i, (arg, param)) in
+                                args.iter().skip(1).zip(params.iter()).enumerate()
+                            {
+                                if !self.infer.unify(param, &arg.ty) {
+                                    self.diags.push(diag(
+                                        format!(
+                                            "mismatched types in argument {} of `spawn`: expected `{}`, found `{}`",
+                                            i + 1,
+                                            self.infer.concrete(param),
+                                            self.infer.concrete(&arg.ty)
+                                        ),
+                                        arg.span,
+                                    ));
+                                }
+                            }
+                            Type::Task(Box::new(ret))
+                        }
+                        None => Type::Unit,
+                    }
+                }
+            }
+            Builtin::Await => {
+                if n != 1 {
+                    self.diags
+                        .push(diag(format!("`await` expects 1 argument, found {n}"), span));
+                    Type::Unit
+                } else {
+                    match self.infer.resolve(&args[0].ty) {
+                        Type::Task(e) => *e,
+                        Type::Var(_) => {
+                            let e = self.infer.fresh();
+                            self.infer.unify(&args[0].ty, &Type::Task(Box::new(e.clone())));
+                            e
+                        }
+                        _ => {
+                            self.diags.push(diag(
+                                format!(
+                                    "`await` expects a `Task`, found `{}`",
+                                    self.infer.concrete(&args[0].ty)
+                                ),
+                                args[0].span,
+                            ));
+                            Type::Unit
+                        }
+                    }
+                }
+            }
+            Builtin::Channel => {
+                if n != 0 {
+                    self.diags
+                        .push(diag(format!("`channel` expects 0 arguments, found {n}"), span));
+                }
+                let e = self.infer.fresh();
+                Type::Channel(Box::new(e))
+            }
+            Builtin::Send => {
+                if n != 2 {
+                    self.diags
+                        .push(diag(format!("`send` expects 2 arguments, found {n}"), span));
+                    Type::Unit
+                } else {
+                    let elem = match self.infer.resolve(&args[0].ty) {
+                        Type::Channel(e) => Some(*e),
+                        Type::Var(_) => {
+                            let e = self.infer.fresh();
+                            self.infer.unify(&args[0].ty, &Type::Channel(Box::new(e.clone())));
+                            Some(e)
+                        }
+                        _ => {
+                            self.diags.push(diag(
+                                format!(
+                                    "`send` expects a `Channel` as its first argument, found `{}`",
+                                    self.infer.concrete(&args[0].ty)
+                                ),
+                                args[0].span,
+                            ));
+                            None
+                        }
+                    };
+                    if let Some(e) = elem {
+                        if !self.infer.unify(&e, &args[1].ty) {
+                            self.diags.push(diag(
+                                format!(
+                                    "mismatched types in `send`: expected `{}`, found `{}`",
+                                    self.infer.concrete(&e),
+                                    self.infer.concrete(&args[1].ty)
+                                ),
+                                args[1].span,
+                            ));
+                        }
+                    }
+                    Type::Unit
+                }
+            }
+            Builtin::Recv => {
+                if n != 1 {
+                    self.diags
+                        .push(diag(format!("`recv` expects 1 argument, found {n}"), span));
+                    Type::Unit
+                } else {
+                    match self.infer.resolve(&args[0].ty) {
+                        Type::Channel(e) => *e,
+                        Type::Var(_) => {
+                            let e = self.infer.fresh();
+                            self.infer.unify(&args[0].ty, &Type::Channel(Box::new(e.clone())));
+                            e
+                        }
+                        _ => {
+                            self.diags.push(diag(
+                                format!(
+                                    "`recv` expects a `Channel`, found `{}`",
+                                    self.infer.concrete(&args[0].ty)
+                                ),
+                                args[0].span,
+                            ));
+                            Type::Unit
+                        }
+                    }
+                }
+            }
+        };
+        self.typed(
+            TypedExprKind::Call { callee: Callee::Builtin(builtin), args },
+            result,
             span,
         )
     }
+
+    fn check_closure(
+        &mut self,
+        params: &[Param],
+        ret: &Option<TypeExpr>,
+        body: &Block,
+        span: Span,
+    ) -> TypedExpr {
+        self.frames.push(CaptureFrame { captures: Vec::new(), seen: HashSet::new() });
+        self.scopes.push(HashMap::new());
+        let mut typed_params = Vec::new();
+        let mut param_tys = Vec::new();
+        for p in params {
+            if self.scopes.last().unwrap().contains_key(&p.name) {
+                self.diags.push(diag(
+                    format!("duplicate parameter `{}` in closure", p.name),
+                    p.span,
+                ));
+            }
+            let pty = self.resolve_type_expr(&p.ty, &HashMap::new(), self.current_self.clone());
+            let id = self.fresh_id();
+            self.scopes.last_mut().unwrap().insert(
+                p.name.clone(),
+                LocalInfo {
+                    id,
+                    name: p.name.clone(),
+                    ty: pty.clone(),
+                    mutable: false,
+                    frame_depth: self.frames.len(),
+                },
+            );
+            typed_params.push(TypedParam { id, name: p.name.clone(), ty: pty.clone(), span: p.span });
+            param_tys.push(pty);
+        }
+
+        let fresh_ret = self.infer.fresh();
+        let prev_ret = std::mem::replace(&mut self.ret_ty, fresh_ret);
+        let mut annotated_ok = false;
+        let mut annotated_ty = Type::Unit;
+        if let Some(te) = ret {
+            let before = self.diags.len();
+            let resolved = self.resolve_type_expr(te, &HashMap::new(), self.current_self.clone());
+            if self.diags.len() == before {
+                self.ret_ty = resolved.clone();
+                annotated_ok = true;
+                annotated_ty = resolved;
+            }
+        } else if !body_has_return(body) {
+            self.ret_ty = Type::Unit;
+        }
+
+        let typed_body = self.check_block(body);
+        let closure_ret = self.ret_ty.clone();
+        if annotated_ok {
+            let concrete = self.infer.concrete(&annotated_ty);
+            if concrete != Type::Unit && !block_returns(body) {
+                self.diags.push(diag(
+                    format!(
+                        "closure with return type `{}` may finish without returning a value",
+                        concrete
+                    ),
+                    span,
+                ));
+            }
+        }
+        self.ret_ty = prev_ret;
+        self.scopes.pop();
+        let frame = self.frames.pop().unwrap();
+        let captures = frame.captures;
+        let fn_ty =
+            Type::Fn { params: param_tys, ret: Box::new(closure_ret.clone()) };
+        self.typed(
+            TypedExprKind::Closure {
+                params: typed_params,
+                ret: closure_ret,
+                body: typed_body,
+                captures,
+            },
+            fn_ty,
+            span,
+        )
+    }
+}
+
+fn builtin_of(name: &str) -> Option<Builtin> {
+    Some(match name {
+        "print" => Builtin::Print,
+        "print_debug" => Builtin::PrintDebug,
+        "len" => Builtin::Len,
+        "push" => Builtin::Push,
+        "spawn" => Builtin::Spawn,
+        "await" => Builtin::Await,
+        "channel" => Builtin::Channel,
+        "send" => Builtin::Send,
+        "recv" => Builtin::Recv,
+        _ => return None,
+    })
+}
+
+fn place_root_name(kind: &TypedExprKind) -> Option<String> {
+    match kind {
+        TypedExprKind::Local { name, .. } => Some(name.clone()),
+        TypedExprKind::Field { base, .. } => place_root_name(&base.kind),
+        TypedExprKind::Index { base, .. } => place_root_name(&base.kind),
+        _ => None,
+    }
+}
+
+fn place_root_name_expr(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Var(name) => Some(name.clone()),
+        ExprKind::Field { base, .. } => place_root_name_expr(base),
+        ExprKind::Index { base, .. } => place_root_name_expr(base),
+        _ => None,
+    }
+}
+
+fn has_type_var(t: &Type) -> bool {
+    match t {
+        Type::Var(_) => true,
+        Type::Array(e) | Type::Channel(e) | Type::Task(e) => has_type_var(e),
+        Type::Struct(_, args) | Type::Enum(_, args) => args.iter().any(has_type_var),
+        Type::Fn { params, ret } => params.iter().any(has_type_var) || has_type_var(ret),
+        _ => false,
+    }
+}
+
+fn overload_method_name(op: BinOp) -> Option<&'static str> {
+    Some(match op {
+        BinOp::Add => "add",
+        BinOp::Sub => "sub",
+        BinOp::Mul => "mul",
+        BinOp::Div => "div",
+        BinOp::Rem => "rem",
+        BinOp::Eq | BinOp::Ne => "eq",
+        BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => "lt",
+        BinOp::And | BinOp::Or => return None,
+    })
 }
 
 // ----- return-path analysis ------------------------------------------------
@@ -603,6 +2154,9 @@ fn stmt_returns(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Return { .. } => true,
         Stmt::If(if_stmt) => if_returns(if_stmt),
+        Stmt::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| block_returns(&a.body))
+        }
         _ => false,
     }
 }
@@ -616,23 +2170,437 @@ fn if_returns(if_stmt: &IfStmt) -> bool {
     else_returns && block_returns(&if_stmt.then_block)
 }
 
+fn body_has_return(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_has_return)
+}
+
+fn stmt_has_return(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { .. } => true,
+        Stmt::If(if_stmt) => if_has_return(if_stmt),
+        Stmt::While { body, .. } => body_has_return(body),
+        Stmt::Match { arms, .. } => arms.iter().any(|a| body_has_return(&a.body)),
+        _ => false,
+    }
+}
+
+fn if_has_return(if_stmt: &IfStmt) -> bool {
+    if body_has_return(&if_stmt.then_block) {
+        return true;
+    }
+    match &if_stmt.else_branch {
+        Some(ElseBranch::Block(block)) => body_has_return(block),
+        Some(ElseBranch::If(inner)) => if_has_return(inner),
+        None => false,
+    }
+}
+
+fn type_to_expr(t: &Type, span: Span) -> TypeExpr {
+    match t {
+        Type::Array(e) => TypeExpr {
+            name: "Array".to_string(),
+            args: vec![type_to_expr(e, span)],
+            ret: None,
+            span,
+        },
+        Type::Struct(n, args) | Type::Enum(n, args) => TypeExpr {
+            name: n.clone(),
+            args: args.iter().map(|a| type_to_expr(a, span)).collect(),
+            ret: None,
+            span,
+        },
+        Type::Fn { params, ret } => TypeExpr {
+            name: "Fn".to_string(),
+            args: params.iter().map(|p| type_to_expr(p, span)).collect(),
+            ret: Some(Box::new(type_to_expr(ret, span))),
+            span,
+        },
+        Type::Channel(e) | Type::Task(e) => TypeExpr {
+            name: if matches!(t, Type::Channel(_)) { "Channel" } else { "Task" }.to_string(),
+            args: vec![type_to_expr(e, span)],
+            ret: None,
+            span,
+        },
+        other => TypeExpr::plain(other.name(), span),
+    }
+}
+
+fn subst_type_expr(te: &TypeExpr, map: &HashMap<String, Type>) -> TypeExpr {
+    if te.args.is_empty() && te.ret.is_none() {
+        if let Some(t) = map.get(&te.name) {
+            return type_to_expr(t, te.span);
+        }
+    }
+    TypeExpr {
+        name: te.name.clone(),
+        args: te.args.iter().map(|a| subst_type_expr(a, map)).collect(),
+        ret: te.ret.as_ref().map(|r| Box::new(subst_type_expr(r, map))),
+        span: te.span,
+    }
+}
+
+fn subst_block(block: &Block, map: &HashMap<String, Type>) -> Block {
+    Block {
+        stmts: block.stmts.iter().map(|s| subst_stmt(s, map)).collect(),
+        span: block.span,
+    }
+}
+
+fn subst_stmt(stmt: &Stmt, map: &HashMap<String, Type>) -> Stmt {
+    match stmt {
+        Stmt::Let { mutable, name, name_span, ty, value, span } => Stmt::Let {
+            mutable: *mutable,
+            name: name.clone(),
+            name_span: *name_span,
+            ty: ty.as_ref().map(|t| subst_type_expr(t, map)),
+            value: subst_expr(value, map),
+            span: *span,
+        },
+        Stmt::Return { value, span } => Stmt::Return {
+            value: value.as_ref().map(|v| subst_expr(v, map)),
+            span: *span,
+        },
+        Stmt::If(s) => Stmt::If(subst_if(s, map)),
+        Stmt::While { cond, body, span } => Stmt::While {
+            cond: subst_expr(cond, map),
+            body: subst_block(body, map),
+            span: *span,
+        },
+        Stmt::Match { scrutinee, arms, span } => Stmt::Match {
+            scrutinee: subst_expr(scrutinee, map),
+            arms: arms
+                .iter()
+                .map(|a| MatchArm {
+                    pattern: a.pattern.clone(),
+                    body: subst_block(&a.body, map),
+                    span: a.span,
+                })
+                .collect(),
+            span: *span,
+        },
+        Stmt::Assign { target, value, span } => Stmt::Assign {
+            target: subst_expr(target, map),
+            value: subst_expr(value, map),
+            span: *span,
+        },
+        Stmt::Expr(e) => Stmt::Expr(subst_expr(e, map)),
+    }
+}
+
+fn subst_if(s: &IfStmt, map: &HashMap<String, Type>) -> IfStmt {
+    IfStmt {
+        cond: subst_expr(&s.cond, map),
+        then_block: subst_block(&s.then_block, map),
+        else_branch: s.else_branch.as_ref().map(|b| match b {
+            ElseBranch::Block(blk) => ElseBranch::Block(subst_block(blk, map)),
+            ElseBranch::If(inner) => ElseBranch::If(Box::new(subst_if(inner, map))),
+        }),
+        span: s.span,
+    }
+}
+
+fn subst_expr(expr: &Expr, map: &HashMap<String, Type>) -> Expr {
+    let kind = match &expr.kind {
+        ExprKind::Int(v) => ExprKind::Int(*v),
+        ExprKind::Float(v) => ExprKind::Float(*v),
+        ExprKind::Str(v) => ExprKind::Str(v.clone()),
+        ExprKind::Bool(v) => ExprKind::Bool(*v),
+        ExprKind::Var(n) => ExprKind::Var(n.clone()),
+        ExprKind::Call { name, name_span, args } => ExprKind::Call {
+            name: name.clone(),
+            name_span: *name_span,
+            args: args.iter().map(|a| subst_expr(a, map)).collect(),
+        },
+        ExprKind::Array(elems) => {
+            ExprKind::Array(elems.iter().map(|e| subst_expr(e, map)).collect())
+        }
+        ExprKind::StructLit { name, name_span, fields } => ExprKind::StructLit {
+            name: name.clone(),
+            name_span: *name_span,
+            fields: fields
+                .iter()
+                .map(|f| StructLitField {
+                    name: f.name.clone(),
+                    name_span: f.name_span,
+                    value: subst_expr(&f.value, map),
+                })
+                .collect(),
+        },
+        ExprKind::Field { base, name, name_span } => ExprKind::Field {
+            base: Box::new(subst_expr(base, map)),
+            name: name.clone(),
+            name_span: *name_span,
+        },
+        ExprKind::Index { base, index } => ExprKind::Index {
+            base: Box::new(subst_expr(base, map)),
+            index: Box::new(subst_expr(index, map)),
+        },
+        ExprKind::MethodCall { receiver, name, name_span, args } => ExprKind::MethodCall {
+            receiver: Box::new(subst_expr(receiver, map)),
+            name: name.clone(),
+            name_span: *name_span,
+            args: args.iter().map(|a| subst_expr(a, map)).collect(),
+        },
+        ExprKind::Closure { params, ret, body } => ExprKind::Closure {
+            params: params
+                .iter()
+                .map(|p| Param {
+                    name: p.name.clone(),
+                    name_span: p.name_span,
+                    ty: subst_type_expr(&p.ty, map),
+                    span: p.span,
+                })
+                .collect(),
+            ret: ret.as_ref().map(|r| subst_type_expr(r, map)),
+            body: subst_block(body, map),
+        },
+        ExprKind::Unary { op, operand } => ExprKind::Unary {
+            op: *op,
+            operand: Box::new(subst_expr(operand, map)),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: Box::new(subst_expr(lhs, map)),
+            rhs: Box::new(subst_expr(rhs, map)),
+        },
+    };
+    Expr { kind, span: expr.span }
+}
+
+// ----- concrete-type finalization -------------------------------------------
+
+struct Finalizer<'a> {
+    infer: &'a Infer,
+    used: Vec<Type>,
+}
+
+impl<'a> Finalizer<'a> {
+    fn ty(&mut self, t: &mut Type) -> Type {
+        let c = self.infer.concrete(t);
+        *t = c.clone();
+        self.used.push(c.clone());
+        c
+    }
+
+    fn finalize_fn(&mut self, f: &mut TypedFn) {
+        self.ty(&mut f.ret);
+        for p in &mut f.params {
+            self.ty(&mut p.ty);
+        }
+        self.finalize_block(&mut f.body);
+    }
+
+    fn finalize_block(&mut self, b: &mut TypedBlock) {
+        for s in &mut b.stmts {
+            self.finalize_stmt(s);
+        }
+    }
+
+    fn finalize_stmt(&mut self, s: &mut TypedStmt) {
+        match s {
+            TypedStmt::Let { value, .. } => self.finalize_expr(value),
+            TypedStmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    self.finalize_expr(v);
+                }
+            }
+            TypedStmt::If(i) => self.finalize_if(i),
+            TypedStmt::While { cond, body, .. } => {
+                self.finalize_expr(cond);
+                self.finalize_block(body);
+            }
+            TypedStmt::Match { scrutinee, arms, .. } => {
+                self.finalize_expr(scrutinee);
+                for arm in arms {
+                    self.finalize_pattern(&mut arm.pattern);
+                    self.finalize_block(&mut arm.body);
+                }
+            }
+            TypedStmt::Assign { target, value, .. } => {
+                match target {
+                    AssignTarget::Local { .. } => {}
+                    AssignTarget::Field { base, .. } => self.finalize_expr(base),
+                    AssignTarget::Index { base, index } => {
+                        self.finalize_expr(base);
+                        self.finalize_expr(index);
+                    }
+                }
+                self.finalize_expr(value);
+            }
+            TypedStmt::Expr(e) => self.finalize_expr(e),
+        }
+    }
+
+    fn finalize_if(&mut self, i: &mut TypedIf) {
+        self.finalize_expr(&mut i.cond);
+        self.finalize_block(&mut i.then_block);
+        match &mut i.else_branch {
+            Some(TypedElse::Block(b)) => self.finalize_block(b),
+            Some(TypedElse::If(inner)) => self.finalize_if(inner),
+            None => {}
+        }
+    }
+
+    fn finalize_pattern(&mut self, p: &mut TypedPattern) {
+        let ty = self.ty(&mut p.ty);
+        if let TypedPatternKind::Variant { enum_name, fields, .. } = &mut p.kind {
+            if let Type::Enum(_, _) = &ty {
+                *enum_name = ty.mangled_name();
+            }
+            for f in fields {
+                self.finalize_pattern(f);
+            }
+        }
+    }
+
+    fn finalize_expr(&mut self, e: &mut TypedExpr) {
+        let ty = self.ty(&mut e.ty);
+        match &mut e.kind {
+            TypedExprKind::Int(_)
+            | TypedExprKind::Float(_)
+            | TypedExprKind::Str(_)
+            | TypedExprKind::Bool(_)
+            | TypedExprKind::Unit
+            | TypedExprKind::Local { .. }
+            | TypedExprKind::FnRef(_) => {}
+            TypedExprKind::Closure { params, ret, body, captures } => {
+                for p in params {
+                    self.ty(&mut p.ty);
+                }
+                self.ty(ret);
+                for c in captures {
+                    self.ty(&mut c.ty);
+                }
+                self.finalize_block(body);
+            }
+            TypedExprKind::Call { args, .. } => {
+                for a in args {
+                    self.finalize_expr(a);
+                }
+            }
+            TypedExprKind::Array(elems) => {
+                for el in elems {
+                    self.finalize_expr(el);
+                }
+            }
+            TypedExprKind::StructLit { name, fields } => {
+                if let Type::Struct(_, _) = &ty {
+                    *name = ty.mangled_name();
+                }
+                for f in fields {
+                    self.finalize_expr(&mut f.value);
+                }
+            }
+            TypedExprKind::EnumLit { enum_name, fields, .. } => {
+                if let Type::Enum(_, _) = &ty {
+                    *enum_name = ty.mangled_name();
+                }
+                for f in fields {
+                    self.finalize_expr(f);
+                }
+            }
+            TypedExprKind::Field { base, .. } => self.finalize_expr(base),
+            TypedExprKind::Index { base, index } => {
+                self.finalize_expr(base);
+                self.finalize_expr(index);
+            }
+            TypedExprKind::Borrow(inner) => self.finalize_expr(inner),
+            TypedExprKind::Unary { operand, .. } => self.finalize_expr(operand),
+            TypedExprKind::Binary { lhs, rhs, .. } => {
+                self.finalize_expr(lhs);
+                self.finalize_expr(rhs);
+            }
+        }
+    }
+}
+
+impl Checker {
+    /// Instantiate concrete generic structs/enums and their field types that
+    /// were referenced only after finalization (e.g. inferred generic calls).
+    fn ensure_referenced(&mut self, used: &[Type]) {
+        let mut work: VecDeque<Type> = used.iter().cloned().collect();
+        let mut seen_structs: HashSet<String> = HashSet::new();
+        let mut seen_enums: HashSet<String> = HashSet::new();
+        while let Some(ty) = work.pop_front() {
+            let mname = ty.mangled_name();
+            match ty {
+                Type::Array(e) | Type::Channel(e) | Type::Task(e) => work.push_back(*e),
+                Type::Fn { params, ret } => {
+                    for p in params {
+                        work.push_back(p);
+                    }
+                    work.push_back(*ret);
+                }
+                Type::Struct(name, args) => {
+                    for a in &args {
+                        work.push_back(a.clone());
+                    }
+                    if !seen_structs.insert(mname.clone()) {
+                        continue;
+                    }
+                    let Some(decl) = self.structs_src.get(&name) else { continue };
+                    if decl.generics.len() != args.len() {
+                        continue;
+                    }
+                    if !self.instantiated_structs.contains_key(&mname) {
+                        self.ensure_struct(&name, args, Span::default());
+                    }
+                    if let Some(s) = self.instantiated_structs.get(&mname).cloned() {
+                        for f in s.fields {
+                            work.push_back(f.ty);
+                        }
+                    }
+                }
+                Type::Enum(name, args) => {
+                    for a in &args {
+                        work.push_back(a.clone());
+                    }
+                    if !seen_enums.insert(mname.clone()) {
+                        continue;
+                    }
+                    let Some(decl) = self.enums_src.get(&name) else { continue };
+                    if decl.generics.len() != args.len() {
+                        continue;
+                    }
+                    if !self.instantiated_enums.contains_key(&mname) {
+                        self.ensure_enum(&name, args, Span::default());
+                    }
+                    if let Some(e) = self.instantiated_enums.get(&mname).cloned() {
+                        for v in e.variants {
+                            for f in v.fields {
+                                work.push_back(f);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ember_parser::parse;
 
     fn check_src(src: &str) -> Result<TypedProgram, Vec<Diagnostic>> {
-        check(&parse(src).unwrap())
+        let program = parse(src).expect("parse failed");
+        check(&program)
     }
 
     fn errors(src: &str) -> Vec<String> {
-        check_src(src).unwrap_err().into_iter().map(|d| d.message).collect()
+        check_src(src)
+            .expect_err("expected type errors")
+            .into_iter()
+            .map(|d| d.message)
+            .collect()
     }
 
     fn assert_error(src: &str, needle: &str) {
         let errs = errors(src);
         assert!(
-            errs.iter().any(|m| m.contains(needle)),
+            errs.iter().any(|e| e.contains(needle)),
             "expected error containing {needle:?}, got {errs:?}"
         );
     }
@@ -680,7 +2648,7 @@ fn main() {
         .unwrap();
         let stmts = &typed.fns[0].body.stmts;
         let ty_of = |i: usize| match &stmts[i] {
-            TypedStmt::Let { value, .. } => value.ty,
+            TypedStmt::Let { value, .. } => value.ty.clone(),
             other => panic!("unexpected stmt {other:?}"),
         };
         assert_eq!(ty_of(0), Type::Int);
@@ -830,4 +2798,648 @@ fn main() {
     fn reports_void_call_used_as_value() {
         assert_error("fn nothing() {}\nfn main() {\n    let x = nothing() + 1\n    print(x)\n}", "mismatched operand types for `+`: `Unit` and `Int`");
     }
+
+    // ----- composite types --------------------------------------------------
+
+    #[test]
+    fn structs_literals_fields_and_assignment() {
+        let typed = check_src(
+            r#"
+struct Point {
+    x: Int,
+    y: Int,
 }
+
+fn main() {
+    var p = Point { x: 1, y: 2 }
+    p.x = p.x + 5
+    let q = Point { y: p.y, x: 3 }
+    print(p.x + q.y)
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(typed.structs.len(), 1);
+        assert_eq!(typed.structs[0].name, "Point");
+        assert_eq!(typed.structs[0].fields.len(), 2);
+        let stmts = &typed.fns[0].body.stmts;
+        match &stmts[0] {
+            TypedStmt::Let { value, .. } => {
+                assert_eq!(value.ty, Type::Struct("Point".into(), vec![]));
+                assert!(matches!(&value.kind, TypedExprKind::StructLit { name, .. } if name == "Point"));
+            }
+            other => panic!("unexpected stmt {other:?}"),
+        }
+        match &stmts[1] {
+            TypedStmt::Assign { target: AssignTarget::Field { name, .. }, .. } => assert_eq!(name, "x"),
+            other => panic!("unexpected stmt {other:?}"),
+        }
+    }
+
+    #[test]
+    fn struct_errors() {
+        assert_error(
+            "struct Point { x: Int }\nfn main() {\n    let p = Point { x: 1, y: 2 }\n}",
+            "no field `y` on struct `Point`",
+        );
+        assert_error(
+            "struct Point { x: Int, y: Int }\nfn main() {\n    let p = Point { x: 1 }\n}",
+            "missing field `y` in struct literal of `Point`",
+        );
+        assert_error(
+            "struct Point { x: Int }\nfn main() {\n    let p = Point { x: \"a\" }\n}",
+            "mismatched types in field `x` of `Point`: expected `Int`, found `String`",
+        );
+        assert_error(
+            "struct Point { x: Int }\nfn main() {\n    let p = Point { x: 1 }\n    print(p.z)\n}",
+            "no field `z` on struct `Point`",
+        );
+        assert_error(
+            "struct Point { x: Int }\nfn main() {\n    let p = Point { x: 1 }\n    print(p.x.y)\n}",
+            "cannot access field `y` on type `Int`",
+        );
+        assert_error(
+            "fn main() {\n    let p = Nope { x: 1 }\n}",
+            "unknown struct `Nope`",
+        );
+        assert_error(
+            "struct S { a: S }\nfn main() {}",
+            "recursive struct `S` is not supported",
+        );
+        assert_error(
+            "struct S { a: Int }\nstruct S { b: Int }\nfn main() {}",
+            "duplicate struct `S`",
+        );
+    }
+
+    #[test]
+    fn enums_and_match() {
+        let typed = check_src(
+            r#"
+enum Color {
+    Red,
+    Green,
+}
+
+enum Opt {
+    Some(Int),
+    None,
+}
+
+fn describe(c: Color) -> Int {
+    match c {
+        Red => {
+            return 1
+        }
+        Green => {
+            return 2
+        }
+    }
+}
+
+fn unwrap_or(o: Opt, fallback: Int) -> Int {
+    match o {
+        Some(v) => {
+            return v
+        }
+        None => {
+            return fallback
+        }
+    }
+}
+
+fn main() {
+    print(describe(Red))
+    print(unwrap_or(Some(5), 0))
+    print(unwrap_or(None, 7))
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(typed.enums.len(), 2);
+        let enums: Vec<&TypedEnum> = typed.enums.iter().collect();
+        let opt = enums.iter().find(|e| e.name == "Opt").unwrap();
+        assert_eq!(opt.variants.len(), 2);
+        assert_eq!(opt.variants[0].fields, vec![Type::Int]);
+        assert!(matches!(typed.fns[0].body.stmts[0], TypedStmt::Match { .. }));
+        match &typed.fns[1].body.stmts[0] {
+            TypedStmt::Match { arms, .. } => match &arms[0].pattern.kind {
+                TypedPatternKind::Variant { enum_name, variant, fields } => {
+                    assert_eq!(enum_name, "Opt");
+                    assert_eq!(variant, "Some");
+                    assert!(matches!(fields[0].kind, TypedPatternKind::Binding { .. }));
+                }
+                other => panic!("unexpected pattern {other:?}"),
+            },
+            other => panic!("unexpected stmt {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enum_errors() {
+        assert_error(
+            "enum Opt { Some(Int), None }\nfn main() {\n    print(Some(\"a\"))\n}",
+            "mismatched types in argument 1 of `Opt::Some`: expected `Int`, found `String`",
+        );
+        assert_error(
+            "enum Opt { Some(Int), None }\nfn main() {\n    print(Some(1, 2))\n}",
+            "enum variant `Opt::Some` expects 1 argument, found 2",
+        );
+        assert_error(
+            "enum Opt { Some(Int), None }\nfn main() {\n    let o = Some(1)\n    match o {\n        Some(v) => {\n            print(v)\n        }\n        Missing => {\n            print(0)\n        }\n    }\n}",
+            "unknown enum variant `Missing`",
+        );
+        assert_error(
+            "enum Opt { Some(Int), None }\nfn main() {\n    let o = Some(1)\n    match o {\n        Some(v) => {\n            print(v)\n        }\n        None(w) => {\n            print(w)\n        }\n    }\n}",
+            "enum variant `Opt::None` expects 0 arguments, found 1",
+        );
+        assert_error(
+            "enum A { X }\nenum B { Y }\nfn main() {\n    let a = X\n    match a {\n        Y => {\n            print(1)\n        }\n    }\n}",
+            "mismatched types in match pattern: expected `A`, found `B`",
+        );
+        assert_error("enum S { Loop(S) }\nfn main() {}", "recursive enum `S` is not supported");
+        assert_error("enum E { A }\nenum E { B }\nfn main() {}", "duplicate enum `E`");
+    }
+
+    #[test]
+    fn arrays_len_push_index_assignment() {
+        let typed = check_src(
+            r#"
+fn main() {
+    var xs = [1, 2, 3]
+    push(xs, 4)
+    xs[0] = xs[1] + xs[2]
+    print(len(xs))
+    print(xs[0])
+    let ys: [Int] = [4, 5]
+    print(len(ys))
+}
+"#,
+        )
+        .unwrap();
+        let stmts = &typed.fns[0].body.stmts;
+        match &stmts[0] {
+            TypedStmt::Let { value, .. } => {
+                assert_eq!(value.ty, Type::Array(Box::new(Type::Int)));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &stmts[2] {
+            TypedStmt::Assign { target: AssignTarget::Index { .. }, .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn array_errors() {
+        assert_error(
+            "fn main() {\n    let xs = [1, \"a\"]\n}",
+            "mismatched types in array element",
+        );
+        assert_error(
+            "fn main() {\n    let xs = [1]\n    push(xs, 2)\n}",
+            "cannot push to immutable variable `xs`; declare it with `var`",
+        );
+        assert_error(
+            "fn main() {\n    let xs = [1]\n    push(xs, \"a\")\n}",
+            "mismatched types in `push`: expected `Int`, found `String`",
+        );
+        assert_error(
+            "fn main() {\n    var x = 1\n    push(x, 2)\n}",
+            "`push` expects an array as its first argument, found `Int`",
+        );
+        assert_error(
+            "fn main() {\n    push([1], 2)\n}",
+            "`push` expects a variable as its first argument",
+        );
+        assert_error(
+            "fn main() {\n    let xs = [1]\n    print(xs[\"a\"])\n}",
+            "array index must be `Int`, found `String`",
+        );
+        assert_error(
+            "fn main() {\n    let x = 1\n    print(x[0])\n}",
+            "cannot index type `Int`",
+        );
+        assert_error(
+            "fn main() {\n    print(len(1))\n}",
+            "`len` expects an array or string, found `Int`",
+        );
+        assert_error(
+            "fn main() {\n    var xs = [1]\n    xs[0] = \"a\"\n}",
+            "mismatched types in array assignment: expected `Int`, found `String`",
+        );
+    }
+
+    // ----- closures and modules ---------------------------------------------
+
+    #[test]
+    fn closures_infer_and_capture() {
+        let typed = check_src(
+            r#"
+fn apply(f: fn(Int) -> Int, x: Int) -> Int {
+    return f(x)
+}
+
+fn main() {
+    let double = |x: Int| -> Int {
+        return x * 2
+    }
+    print(double(21))
+    let base = 10
+    let add_base = |x: Int| -> Int {
+        return x + base
+    }
+    print(add_base(5))
+    let nested = |x: Int| -> Int {
+        let inner = || -> Int {
+            return x + base
+        }
+        return inner()
+    }
+    print(nested(1))
+    print(apply(double, 4))
+    let bump = |x: Int| {
+        return x + 1
+    }
+    print(bump(1))
+}
+"#,
+        )
+        .unwrap();
+        match &typed.fns[1].body.stmts[0] {
+            TypedStmt::Let { value, .. } => match &value.kind {
+                TypedExprKind::Closure { captures, ret, .. } => {
+                    assert!(captures.is_empty());
+                    assert_eq!(*ret, Type::Int);
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+        match &typed.fns[1].body.stmts[3] {
+            TypedStmt::Let { value, .. } => match &value.kind {
+                TypedExprKind::Closure { captures, .. } => {
+                    assert_eq!(captures.len(), 1);
+                    assert_eq!(captures[0].name, "base");
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+        match &typed.fns[1].body.stmts[5] {
+            TypedStmt::Let { value, .. } => match &value.kind {
+                TypedExprKind::Closure { captures, .. } => {
+                    let names: Vec<&str> = captures.iter().map(|c| c.name.as_str()).collect();
+                    assert_eq!(names, vec!["base"]);
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn closure_errors() {
+        assert_error(
+            "fn main() {\n    let f = |x: Int| -> Int {\n        return x\n    }\n    print(f(1, 2))\n}",
+            "function `f` expects 1 argument, found 2",
+        );
+        assert_error(
+            "fn main() {\n    let f = |x: Int| -> Int {\n        return x\n    }\n    print(f(\"a\"))\n}",
+            "mismatched types in argument 1 of `f`: expected `Int`, found `String`",
+        );
+        assert_error(
+            "fn main() {\n    let f = |x: Int| -> Int {\n        print(x)\n    }\n}",
+            "closure with return type `Int` may finish without returning a value",
+        );
+        assert_error(
+            "fn main() {\n    let x = 1\n    let f = |x: Int, x: Int| -> Int {\n        return x\n    }\n}",
+            "duplicate parameter `x` in closure",
+        );
+        assert_error(
+            "fn main() {\n    let x = 1\n    let f = || -> Int {\n        x = 2\n        return x\n    }\n}",
+            "cannot assign to captured variable `x`",
+        );
+        assert_error(
+            "fn main() {\n    let x = 1\n    print(x(1))\n}",
+            "`x` is not a function (found `Int`)",
+        );
+    }
+
+    // ----- generics, traits and operator overloading -------------------------
+
+    #[test]
+    fn generic_functions_monomorphize_per_call_site() {
+        let typed = check_src(
+            r#"
+fn id<T>(x: T) -> T {
+    return x
+}
+
+fn first<T>(xs: [T]) -> T {
+    return xs[0]
+}
+
+fn main() {
+    print(id(1))
+    print(id("two"))
+    print(first([3, 4]))
+    print(first(["a", "b"]))
+}
+"#,
+        )
+        .unwrap();
+        let names: Vec<&str> = typed.fns.iter().map(|f| f.name.as_str()).collect();
+        let ids: Vec<&&str> = names.iter().filter(|n| n.starts_with("id__")).collect();
+        assert_eq!(ids.len(), 2, "{names:?}");
+        assert!(names.contains(&"id__Int"), "{names:?}");
+        assert!(names.contains(&"id__String"), "{names:?}");
+        assert!(names.contains(&"first__Int"), "{names:?}");
+        assert!(names.contains(&"first__String"), "{names:?}");
+        let id_int = typed.fns.iter().find(|f| f.name == "id__Int").unwrap();
+        assert_eq!(id_int.params[0].ty, Type::Int);
+        assert_eq!(id_int.ret, Type::Int);
+    }
+
+    #[test]
+    fn generic_structs_and_enums() {
+        let typed = check_src(
+            r#"
+struct Box<T> {
+    value: T,
+}
+
+enum Opt<T> {
+    Some(T),
+    None,
+}
+
+fn wrap<T>(x: T) -> Box<T> {
+    return Box { value: x }
+}
+
+fn unwrap_or<T>(o: Opt<T>, fallback: T) -> T {
+    match o {
+        Some(v) => {
+            return v
+        }
+        None => {
+            return fallback
+        }
+    }
+}
+
+fn main() {
+    let b = wrap("hi")
+    print(b.value)
+    let bi = Box { value: 42 }
+    print(bi.value)
+    let o: Opt<String> = Some("yes")
+    print(unwrap_or(o, "no"))
+    let n: Opt<Int> = None
+    print(unwrap_or(n, 0))
+}
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn generic_errors() {
+        assert_error(
+            "fn id<T>(x: T) -> T {\n    return x\n}\nfn main() {\n    let f = id\n}",
+            "generic function `id` cannot be used as a value",
+        );
+        assert_error(
+            "struct Box<T> { value: T }\nfn main() {\n    let b: Box<Int, Int> = Box { value: 1 }\n}",
+            "struct `Box` expects 1 type argument, found 2",
+        );
+        assert_error(
+            "enum Opt<T> { Some(T), None }\nfn main() {\n    let o: Opt<Int, Int> = None\n}",
+            "enum `Opt` expects 1 type argument, found 2",
+        );
+        assert_error(
+            "struct Node<T> { next: Node<T> }\nfn main() {}",
+            "recursive struct `Node` is not supported",
+        );
+        assert_error(
+            "fn first<T>(xs: [T]) -> T {\n    return xs[0]\n}\nfn main() {\n    print(first(1))\n}",
+            "mismatched types in argument 1 of `first`",
+        );
+    }
+
+    #[test]
+    fn traits_impls_methods_and_operator_overloading() {
+        let typed = check_src(
+            r#"
+trait Add {
+    fn add(self, other: Self) -> Self
+}
+
+trait Eq {
+    fn eq(self, other: Self) -> Bool
+}
+
+struct Vec2 {
+    x: Int,
+    y: Int,
+}
+
+impl Add for Vec2 {
+    fn add(self, other: Vec2) -> Vec2 {
+        return Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+impl Eq for Vec2 {
+    fn eq(self, other: Vec2) -> Bool {
+        return self.x == other.x && self.y == other.y
+    }
+}
+
+impl Vec2 {
+    fn sum(self) -> Int {
+        return self.x + self.y
+    }
+}
+
+fn main() {
+    let a = Vec2 { x: 1, y: 2 }
+    let b = Vec2 { x: 3, y: 4 }
+    let c = a + b
+    print(c.sum())
+    print(a == b)
+    print(c == Vec2 { x: 4, y: 6 })
+}
+"#,
+        )
+        .unwrap();
+        let names: Vec<&str> = typed.fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"Vec2::add"), "{names:?}");
+        assert!(names.contains(&"Vec2::eq"), "{names:?}");
+        assert!(names.contains(&"Vec2::sum"), "{names:?}");
+        let sum = typed.fns.iter().find(|f| f.name == "Vec2::sum").unwrap();
+        assert_eq!(sum.params.len(), 1);
+        assert_eq!(sum.params[0].ty, Type::Struct("Vec2".into(), vec![]));
+        let main = typed.fns.iter().find(|f| f.name == "main").unwrap();
+        match &main.body.stmts[2] {
+            TypedStmt::Let { value, .. } => {
+                assert_eq!(value.ty, Type::Struct("Vec2".into(), vec![]));
+                match &value.kind {
+                    TypedExprKind::Call { callee: Callee::User(name), args } => {
+                        assert_eq!(name, "Vec2::add");
+                        assert_eq!(args.len(), 2);
+                        assert!(matches!(args[0].kind, TypedExprKind::Borrow(_)));
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trait_and_method_errors() {
+        assert_error(
+            "struct S { x: Int }\nimpl Nope for S {\n    fn f(self) -> Int {\n        return self.x\n    }\n}\nfn main() {}",
+            "unknown trait `Nope`",
+        );
+        assert_error(
+            "struct S { x: Int }\nimpl S {\n    fn f(self) -> Int {\n        return self.x\n    }\n    fn f(self) -> Int {\n        return self.x\n    }\n}\nfn main() {}",
+            "duplicate method `f` on `S`",
+        );
+        assert_error(
+            "struct S { x: Int }\nfn main() {\n    let s = S { x: 1 }\n    print(s.missing())\n}",
+            "no method `missing` for type `S`",
+        );
+        assert_error(
+            "struct S { x: Int }\nimpl S {\n    fn get(self) -> Int {\n        return self.x\n    }\n}\nfn main() {\n    let s = S { x: 1 }\n    print(s.get(1))\n}",
+            "method `get` expects 0 arguments, found 1",
+        );
+        assert_error(
+            "fn main() {\n    let x = 1\n    print(x.missing())\n}",
+            "no method `missing` for type `Int`",
+        );
+    }
+
+    #[test]
+    fn overloaded_operator_signature_errors() {
+        assert_error(
+            "struct S { x: Int }\nimpl Add for S {\n    fn add(self) -> S {\n        return self\n    }\n}\nfn main() {\n    let a = S { x: 1 }\n    let b = S { x: 2 }\n    let c = a + b\n}",
+            "operator `+` method `add` expects 2 parameters, found 1",
+        );
+        assert_error(
+            "struct S { x: Int }\nimpl Eq for S {\n    fn eq(self, other: S) -> Int {\n        return self.x\n    }\n}\nfn main() {\n    let a = S { x: 1 }\n    let b = S { x: 2 }\n    print(a == b)\n}",
+            "operator `==` method `eq` must return `Bool`, found `Int`",
+        );
+        assert_error(
+            "struct S { x: Int }\nfn main() {\n    let a = S { x: 1 }\n    let b = S { x: 2 }\n    print(a + b)\n}",
+            "operator `+` is not defined for `S`",
+        );
+    }
+
+    // ----- concurrency -------------------------------------------------------
+
+    #[test]
+    fn spawn_and_await_types() {
+        let typed = check_src(
+            r#"
+fn work(n: Int) -> Int {
+    return n * 2
+}
+
+fn main() {
+    let t = spawn(work, 21)
+    print(await(t))
+}
+"#,
+        )
+        .unwrap();
+        match &typed.fns[1].body.stmts[0] {
+            TypedStmt::Let { value, .. } => {
+                assert_eq!(value.ty, Type::Task(Box::new(Type::Int)));
+                assert!(matches!(
+                    &value.kind,
+                    TypedExprKind::Call { callee: Callee::Builtin(Builtin::Spawn), args } if args.len() == 2
+                ));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &typed.fns[1].body.stmts[1] {
+            TypedStmt::Expr(e) => match &e.kind {
+                TypedExprKind::Call { callee: Callee::Builtin(Builtin::Print), args } => {
+                    assert_eq!(args[0].ty, Type::Int);
+                    assert!(matches!(
+                        args[0].kind,
+                        TypedExprKind::Call { callee: Callee::Builtin(Builtin::Await), .. }
+                    ));
+                }
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn channels_send_recv_types() {
+        let typed = check_src(
+            r#"
+fn main() {
+    let ch = channel()
+    let t = spawn(|| -> Int {
+        send(ch, 7)
+        return 0
+    })
+    let _ = await(t)
+    let got = recv(ch)
+    print(got)
+    let sc = channel()
+    send(sc, "hello")
+    print(recv(sc))
+}
+"#,
+        )
+        .unwrap();
+        match &typed.fns[0].body.stmts[0] {
+            TypedStmt::Let { value, .. } => assert_eq!(value.ty, Type::Channel(Box::new(Type::Int))),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn concurrency_errors() {
+        assert_error(
+            "fn main() {\n    print(await(1))\n}",
+            "`await` expects a `Task`, found `Int`",
+        );
+        assert_error(
+            "fn main() {\n    let t = spawn(1)\n}",
+            "`spawn` expects a function as its first argument, found `Int`",
+        );
+        assert_error(
+            "fn f(a: Int, b: Int) -> Int {\n    return a + b\n}\nfn main() {\n    let t = spawn(f, 1)\n}",
+            "function passed to `spawn` expects 2 arguments, found 1",
+        );
+        assert_error(
+            "fn f(s: String) -> Int {\n    return 1\n}\nfn main() {\n    let t = spawn(f, 1)\n}",
+            "mismatched types in argument 1 of `spawn`: expected `String`, found `Int`",
+        );
+        assert_error(
+            "fn main() {\n    send(1, 2)\n}",
+            "`send` expects a `Channel` as its first argument, found `Int`",
+        );
+        assert_error(
+            "fn main() {\n    let ch = channel()\n    send(ch, \"a\")\n    send(ch, 1)\n}",
+            "mismatched types in `send`: expected `String`, found `Int`",
+        );
+        assert_error(
+            "fn main() {\n    print(recv(1))\n}",
+            "`recv` expects a `Channel`, found `Int`",
+        );
+        assert_error(
+            "fn main() {\n    print(channel(1))\n}",
+            "`channel` expects 0 arguments, found 1",
+        );
+    }
+}
+

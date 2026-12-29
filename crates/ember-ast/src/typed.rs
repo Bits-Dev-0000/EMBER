@@ -9,27 +9,82 @@ use std::fmt;
 /// Identity of a local binding inside one function. Unique per function.
 pub type LocalId = u32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
     Float,
     Bool,
     String,
     Unit,
+    Array(Box<Type>),
+    Struct(String, Vec<Type>),
+    Enum(String, Vec<Type>),
+    Fn {
+        params: Vec<Type>,
+        ret: Box<Type>,
+    },
+    Channel(Box<Type>),
+    Task(Box<Type>),
+    /// Inference variable. Only appears inside the type checker; never in a
+    /// finished [`TypedProgram`].
+    Var(u32),
 }
 
 impl Type {
-    pub fn is_copy(self) -> bool {
-        !matches!(self, Type::String)
+    pub fn is_copy(&self) -> bool {
+        matches!(
+            self,
+            Type::Int
+                | Type::Float
+                | Type::Bool
+                | Type::Unit
+                | Type::Channel(_)
+                | Type::Fn { .. }
+                | Type::Var(_)
+        )
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> String {
         match self {
-            Type::Int => "Int",
-            Type::Float => "Float",
-            Type::Bool => "Bool",
-            Type::String => "String",
-            Type::Unit => "Unit",
+            Type::Int => "Int".to_string(),
+            Type::Float => "Float".to_string(),
+            Type::Bool => "Bool".to_string(),
+            Type::String => "String".to_string(),
+            Type::Unit => "Unit".to_string(),
+            Type::Array(elem) => format!("[{}]", elem.name()),
+            Type::Struct(name, args) => fmt_args(name, args),
+            Type::Enum(name, args) => fmt_args(name, args),
+            Type::Fn { params, ret } => {
+                let ps: Vec<String> = params.iter().map(Type::name).collect();
+                format!("fn({}) -> {}", ps.join(", "), ret.name())
+            }
+            Type::Channel(elem) => format!("Channel<{}>", elem.name()),
+            Type::Task(elem) => format!("Task<{}>", elem.name()),
+            Type::Var(_) => "Int".to_string(),
+        }
+    }
+
+    /// Identifier-safe name used for monomorphized structs, enums and functions.
+    pub fn mangled_name(&self) -> String {
+        match self {
+            Type::Int => "Int".to_string(),
+            Type::Float => "Float".to_string(),
+            Type::Bool => "Bool".to_string(),
+            Type::String => "String".to_string(),
+            Type::Unit => "Unit".to_string(),
+            Type::Array(elem) => format!("Array__{}", elem.mangled_name()),
+            Type::Struct(name, args) | Type::Enum(name, args) => {
+                let mut out = mangle(name);
+                for arg in args {
+                    out.push_str("__");
+                    out.push_str(&arg.mangled_name());
+                }
+                out
+            }
+            Type::Fn { .. } => "Fn".to_string(),
+            Type::Channel(elem) => format!("Channel__{}", elem.mangled_name()),
+            Type::Task(elem) => format!("Task__{}", elem.mangled_name()),
+            Type::Var(_) => "Int".to_string(),
         }
     }
 
@@ -45,15 +100,58 @@ impl Type {
     }
 }
 
+fn fmt_args(name: &str, args: &[Type]) -> String {
+    if args.is_empty() {
+        name.to_string()
+    } else {
+        let parts: Vec<String> = args.iter().map(Type::name).collect();
+        format!("{name}<{}>", parts.join(", "))
+    }
+}
+
+pub fn mangle(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect()
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
+        f.write_str(&self.name())
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedProgram {
     pub fns: Vec<TypedFn>,
+    pub structs: Vec<TypedStruct>,
+    pub enums: Vec<TypedEnum>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedStruct {
+    /// Identifier-safe concrete name (generic arguments already substituted).
+    pub name: String,
+    pub fields: Vec<TypedField>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedField {
+    pub name: String,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedEnum {
+    /// Identifier-safe concrete name (generic arguments already substituted).
+    pub name: String,
+    pub variants: Vec<TypedVariant>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedVariant {
+    pub name: String,
+    pub fields: Vec<Type>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,9 +196,13 @@ pub enum TypedStmt {
         body: TypedBlock,
         span: Span,
     },
+    Match {
+        scrutinee: TypedExpr,
+        arms: Vec<TypedMatchArm>,
+        span: Span,
+    },
     Assign {
-        target: LocalId,
-        name: String,
+        target: AssignTarget,
         value: TypedExpr,
         span: Span,
     },
@@ -114,10 +216,43 @@ impl TypedStmt {
             TypedStmt::Return { span, .. } => *span,
             TypedStmt::If(if_stmt) => if_stmt.span,
             TypedStmt::While { span, .. } => *span,
+            TypedStmt::Match { span, .. } => *span,
             TypedStmt::Assign { span, .. } => *span,
             TypedStmt::Expr(expr) => expr.span,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AssignTarget {
+    Local { id: LocalId, name: String },
+    Field { base: Box<TypedExpr>, name: String },
+    Index { base: Box<TypedExpr>, index: Box<TypedExpr> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedMatchArm {
+    pub pattern: TypedPattern,
+    pub body: TypedBlock,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedPattern {
+    pub kind: TypedPatternKind,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypedPatternKind {
+    Wildcard,
+    Binding { id: LocalId, name: String },
+    Variant {
+        enum_name: String,
+        variant: String,
+        fields: Vec<TypedPattern>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,19 +277,61 @@ pub struct TypedExpr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TypedFieldInit {
+    pub name: String,
+    pub value: TypedExpr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedCapture {
+    pub id: LocalId,
+    pub name: String,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TypedExprKind {
     Int(i64),
     Float(f64),
     Str(String),
     Bool(bool),
+    Unit,
     Local {
         id: LocalId,
         name: String,
+    },
+    FnRef(String),
+    Closure {
+        params: Vec<TypedParam>,
+        ret: Type,
+        body: TypedBlock,
+        captures: Vec<TypedCapture>,
     },
     Call {
         callee: Callee,
         args: Vec<TypedExpr>,
     },
+    Array(Vec<TypedExpr>),
+    StructLit {
+        name: String,
+        fields: Vec<TypedFieldInit>,
+    },
+    EnumLit {
+        enum_name: String,
+        variant: String,
+        fields: Vec<TypedExpr>,
+    },
+    Field {
+        base: Box<TypedExpr>,
+        name: String,
+    },
+    Index {
+        base: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+    },
+    /// Clone the value (used where a borrowed receiver/operand is passed to a
+    /// function or method). Ownership treats the inner expression as borrowed.
+    Borrow(Box<TypedExpr>),
     Unary {
         op: UnaryOp,
         operand: Box<TypedExpr>,
@@ -170,9 +347,18 @@ pub enum TypedExprKind {
 pub enum Callee {
     Builtin(Builtin),
     User(String),
+    Local { id: LocalId, name: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     Print,
+    PrintDebug,
+    Len,
+    Push,
+    Spawn,
+    Await,
+    Channel,
+    Send,
+    Recv,
 }

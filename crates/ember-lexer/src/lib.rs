@@ -18,14 +18,26 @@ pub enum TokenKind {
     While,
     True,
     False,
+    Struct,
+    Enum,
+    Match,
+    Impl,
+    Trait,
+    Import,
     // Punctuation and operators
     LParen,
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Comma,
+    Dot,
     Colon,
+    ColonColon,
     Arrow,
+    FatArrow,
+    Pipe,
     Semicolon,
     Plus,
     Minus,
@@ -69,13 +81,25 @@ impl TokenKind {
             TokenKind::While => "while",
             TokenKind::True => "true",
             TokenKind::False => "false",
+            TokenKind::Struct => "struct",
+            TokenKind::Enum => "enum",
+            TokenKind::Match => "match",
+            TokenKind::Impl => "impl",
+            TokenKind::Trait => "trait",
+            TokenKind::Import => "import",
             TokenKind::LParen => "(",
             TokenKind::RParen => ")",
             TokenKind::LBrace => "{",
             TokenKind::RBrace => "}",
+            TokenKind::LBracket => "[",
+            TokenKind::RBracket => "]",
             TokenKind::Comma => ",",
+            TokenKind::Dot => ".",
             TokenKind::Colon => ":",
+            TokenKind::ColonColon => "::",
             TokenKind::Arrow => "->",
+            TokenKind::FatArrow => "=>",
+            TokenKind::Pipe => "|",
             TokenKind::Semicolon => ";",
             TokenKind::Plus => "+",
             TokenKind::Minus => "-",
@@ -118,6 +142,12 @@ fn keyword(word: &str) -> Option<TokenKind> {
         "while" => TokenKind::While,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
+        "struct" => TokenKind::Struct,
+        "enum" => TokenKind::Enum,
+        "match" => TokenKind::Match,
+        "impl" => TokenKind::Impl,
+        "trait" => TokenKind::Trait,
+        "import" => TokenKind::Import,
         _ => return None,
     })
 }
@@ -316,8 +346,18 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     ')' => TokenKind::RParen,
                     '{' => TokenKind::LBrace,
                     '}' => TokenKind::RBrace,
+                    '[' => TokenKind::LBracket,
+                    ']' => TokenKind::RBracket,
                     ',' => TokenKind::Comma,
-                    ':' => TokenKind::Colon,
+                    '.' => TokenKind::Dot,
+                    ':' => {
+                        if lx.peek() == Some(':') {
+                            lx.advance();
+                            TokenKind::ColonColon
+                        } else {
+                            TokenKind::Colon
+                        }
+                    }
                     ';' => TokenKind::Semicolon,
                     '+' => TokenKind::Plus,
                     '*' => TokenKind::Star,
@@ -335,6 +375,9 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                         if lx.peek() == Some('=') {
                             lx.advance();
                             TokenKind::EqEq
+                        } else if lx.peek() == Some('>') {
+                            lx.advance();
+                            TokenKind::FatArrow
                         } else {
                             TokenKind::Eq
                         }
@@ -367,15 +410,18 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                         lx.advance();
                         TokenKind::AndAnd
                     }
-                    '|' if lx.peek() == Some('|') => {
-                        lx.advance();
-                        TokenKind::OrOr
+                    '|' => {
+                        if lx.peek() == Some('|') {
+                            lx.advance();
+                            TokenKind::OrOr
+                        } else {
+                            TokenKind::Pipe
+                        }
                     }
                     other => {
                         let span = lx.span(start, line, col);
                         let hint = match other {
                             '&' => " (did you mean `&&`?)",
-                            '|' => " (did you mean `||`?)",
                             _ => "",
                         };
                         return Err(err(
