@@ -1,0 +1,21 @@
+[package]
+name = "ember-compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "ember_compiler"
+path = "src/lib.rs"
+
+[[bin]]
+name = "emberc"
+path = "src/main.rs"
+
+[dependencies]
+ember-ast.workspace = true
+ember-lexer.workspace = true
+ember-parser.workspace = true
+ember-typeck.workspace = true
+ember-ownership.workspace = true
+ember-codegen.workspace = true

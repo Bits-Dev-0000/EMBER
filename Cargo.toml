@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ember-ast",
+    "crates/ember-lexer",
+    "crates/ember-parser",
+    "crates/ember-typeck",
+    "crates/ember-ownership",
+    "crates/ember-codegen",
+    "crates/ember-runtime",
+    "crates/ember-compiler",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+ember-ast = { path = "crates/ember-ast" }
+ember-lexer = { path = "crates/ember-lexer" }
+ember-parser = { path = "crates/ember-parser" }
+ember-typeck = { path = "crates/ember-typeck" }
+ember-ownership = { path = "crates/ember-ownership" }
+ember-codegen = { path = "crates/ember-codegen" }
