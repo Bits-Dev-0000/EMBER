@@ -235,7 +235,7 @@ separate top-level `tests/` directory.)
 
 ## Forge toolchain
 
-The sibling [Forge](../FORGE) repository (`forge`) is the project/package CLI
+The sibling [Forge](https://github.com/Bits-Dev-0000/FORGE) repository (`forge`) is the project/package CLI
 for Ember. Its `forge check`, `forge build`, and `forge run` commands find and
 invoke `emberc` (via `EMBERC`, `PATH`, next to `forge`, or a sibling
 `EMBER/target/{release,debug}` directory). Build `emberc` first:
