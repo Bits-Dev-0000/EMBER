@@ -23,14 +23,31 @@ Hello, Developer
 
 ## Highlights
 
-- **Five primitive types**: `Int` (64-bit signed), `Float` (64-bit IEEE),
-  `Bool`, `String`, and `Unit`.
+- **Primitive and composite types**: `Int` (64-bit signed), `Float` (64-bit
+  IEEE), `Bool`, `String`, `Unit`, arrays `[T]`, structs, and enums.
 - **Static type inference** for locals; parameter and return types are written
   down, and recursion / forward references work because all signatures are
   collected before bodies are checked.
 - **Mutable value semantics**: values behave like independent copies, but
-  `String` is not `Copy`. Consuming a `String` moves it; using it again is a
-  compile-time error. `print` and comparisons borrow instead.
+  `String`, arrays, structs, enums, and tasks are not `Copy`. Consuming one
+  moves it; using it again is a compile-time error. `print`/`len`/comparison
+  operands borrow; a field or index read borrows its base, but consuming the
+  non-`Copy` result in move mode moves the root value.
+- **Generics, traits, and operator overloading**: generic functions/structs/
+  enums are monomorphized per concrete use; user traits and `impl` blocks
+  define methods; built-in operator traits (`Add`, `Sub`, `Mul`, `Div`, `Rem`,
+  `Eq`, `Ord`) overload operators on user types.
+- **Closures and function values**: `|x: Int| -> Int { ... }` values with the
+  type `fn(Int) -> Int`; functions can be passed, stored, and spawned.
+- **Pattern matching**: `match` accepts any scrutinee with variant, binding,
+  and `_` patterns (matching is non-exhaustive; unmatched fallthrough is a
+  no-op).
+- **Multi-file modules**: `import "path/to/module.emb"` or
+  `import a::b` with optional `as alias`.
+- **Concurrency**: tasks from `spawn(f, args...)` + `await(task)` and typed
+  channels from `channel()`, `send(ch, value)`, `recv(ch)`.
+- **Colored diagnostics**: `error[phase]` messages with source locations, ANSI
+  color on interactive terminals and opt-in/opt-out environment variables.
 - **Native output**: the compiler emits standalone Rust and invokes `rustc`
   to produce an executable. The runtime is embedded in the generated file, so
   no Ember runtime library is needed at run time.
@@ -70,37 +87,45 @@ fn main() {
 | --- | --- |
 | Functions | `fn name(a: Int) -> Int { ... }` (`->` omitted or `Unit` means no value) |
 | Bindings | `let x = 1` (immutable), `var x = 1` (mutable), optional `: Type` |
-| Assignment | `x = x + 1` (only `var` targets) |
+| Assignment | `x = x + 1` (`var` variables), `s.f = v`, `arr[i] = v` |
+| Composite types | `struct Point { x: Int, y: Int }`, `enum Opt<T> { Some(T), None }`, `[Int]` / `Array<Int>` |
+| Methods / traits | `trait Show { fn show(self) -> String }`, `impl Show for Point { ... }`, inherent `impl Point { ... }` |
+| Generics | `fn wrap<T>(x: T) -> Box<T> { ... }` |
+| Closures / functions | `let f = \|x: Int\| -> Int { return x * 2 }; f(21)`; type `fn(Int) -> Int` |
+| Match | `match opt { Opt::Some(v) => { print(v) } Opt::None => { } }` |
+| Imports | `import "lib/math.emb" as m`, `import geo::vec` |
+| Concurrency | `let t = spawn(f, 1, 2)`, `await(t)`; `let c = channel()`, `send(c, v)`, `recv(c)` |
 | Control flow | `if cond { ... } else if ... { ... } else { ... }`, `while cond { ... }` |
 | Returns | `return expr`, bare `return`, `return` with nothing for `Unit` |
-| Built-in | `print(value)` for every non-`Unit` type |
-| Operators | `+ - * / %`, `== != < <= > >=`, `&& \|\| !`, unary `-` |
+| Built-ins | `print`, `print_debug`, `len`, `push`, `spawn`, `await`, `channel`, `send`, `recv` |
+| Operators | `+ - * / %`, `== != < <= > >=`, `&& \|\| !`, unary `-`; overloadable via operator traits |
 | Comments | `// line` and `/* block */` |
 
 Full details live in [`docs/`](docs/):
 
 - [`docs/LANGUAGE.md`](docs/LANGUAGE.md) — concepts, values, errors, limitations
 - [`docs/SYNTAX.md`](docs/SYNTAX.md) — lexical rules, grammar, precedence
-- [`docs/TYPE_SYSTEM.md`](docs/TYPE_SYSTEM.md) — types, inference, operator rules
+- [`docs/TYPE_SYSTEM.md`](docs/TYPE_SYSTEM.md) — types, inference, generics, traits, operators
 - [`docs/MEMORY_MODEL.md`](docs/MEMORY_MODEL.md) — moves, borrows, loops
-- [`docs/CONCURRENCY.md`](docs/CONCURRENCY.md) — status and planned design
-- [`docs/COMPILER.md`](docs/COMPILER.md) — pipeline, crates, CLI, testing
+- [`docs/CONCURRENCY.md`](docs/CONCURRENCY.md) — tasks, channels, runtime behavior
+- [`docs/COMPILER.md`](docs/COMPILER.md) — pipeline, modules, crates, CLI, testing
 
 ## Compiler pipeline
 
 ```
 source (.emb)
+  → module loader    (imports flattened; aliases prefix declarations)
   → ember-lexer      tokens
   → ember-parser     surface AST (ember-ast)
-  → ember-typeck     typed IR (ember-ast::typed)
+  → ember-typeck     typed IR (ember-ast::typed), monomorphization
   → ember-ownership  flow-sensitive move checking
-  → ember-codegen    Rust source (embeds ember-runtime::print)
+  → ember-codegen    Rust source (embeds ember-runtime)
   → rustc            native executable
 ```
 
 The `emberc` driver in `crates/ember-compiler` runs the whole pipeline.
-Semantic phases stop before code generation: a program with a type or
-ownership error never reaches `rustc`.
+Semantic phases stop before code generation: a program with an import, type,
+or ownership error never reaches `rustc`.
 
 ## Building
 
@@ -132,7 +157,8 @@ $ emberc emit-rust <file.emb>             # print the generated Rust source
 ```
 
 - `build` writes `<file>.exe` on Windows and `<file>` (extension removed) on
-  Unix unless `-o`/`--output` is given.
+  Unix unless `-o`/`--output` is given. Imports are resolved relative to the
+  input file.
 - `run` compiles into the system temporary directory, runs the program, and
   deletes the temporary executable afterwards. The program's exit code is
   returned.
@@ -146,6 +172,10 @@ Error messages include the phase and source location:
 error[ownership]: use of moved value `user`
   --> line 7, column 13
 ```
+
+Diagnostics are colored when stderr is an interactive terminal. Set
+`EMBER_COLOR=always` (or `1`) to force color and `EMBER_COLOR=never` (or `0`)
+or `NO_COLOR` (non-empty) to suppress it.
 
 ## Examples
 
@@ -167,11 +197,11 @@ crates/
   ember-ast/               spans, diagnostics, surface AST, typed IR
   ember-lexer/             tokenizer
   ember-parser/            recursive-descent parser
-  ember-typeck/            signature collection, inference, type checking
+  ember-typeck/            signatures, inference, generics, traits, methods
   ember-ownership/         move/borrow analysis (MVS)
   ember-codegen/           typed IR → Rust source
-  ember-runtime/           print runtime (embedded into generated Rust)
-  ember-compiler/          library driver + emberc CLI + end-to-end tests
+  ember-runtime/           print/collection/concurrency runtime (embedded)
+  ember-compiler/          module loader, driver library, emberc CLI, e2e tests
 examples/hello/main.emb
 examples/basics/main.emb
 docs/                      language and compiler documentation
@@ -179,31 +209,37 @@ docs/                      language and compiler documentation
 
 Each compiler crate has unit tests next to its implementation. End-to-end
 tests live in `crates/ember-compiler/tests/e2e.rs`; they compile and run the
-examples, check the move error path, and verify CLI exit codes. (There is no
+examples, check diagnostics via the CLI, and verify exit codes. (There is no
 separate top-level `tests/` directory.)
 
 ## Status and limitations
 
-Ember is a v0 language and implementation. The following are intentionally
-not implemented yet:
+Ember is a v0 language and implementation. Notable intentional limits:
 
-- **Concurrency**: no threads, channels, or `spawn`; see
-  [`docs/CONCURRENCY.md`](docs/CONCURRENCY.md).
-- **Composite types**: no structs, enums, tuples, arrays, or maps; only the
-  five primitive types.
-- **User-defined generics, traits, or operator overloading**: the only
-  generic surface is the built-in `print` runtime function.
-- **Closures, nested functions, or first-class functions**.
-- **Modules/imports**: a program is a single `.emb` file.
-- **Explicit borrow/lifetime syntax**: none. Ownership is inferred by the
+- **Trait bounds** are parsed and recorded (`<T: Show>`) but not enforced by
+  type checking or monomorphization; **generic impls and generic methods** are
+  not supported.
+- **`match` is not exhaustiveness-checked**; missing arms silently do nothing
+  at run time. Pattern matching is statement-only and arm bodies are blocks,
+  not expressions.
+- **No explicit generic arguments** in expressions (`id::<Int>(x)` does not
+  exist); generic calls are inferred from argument types.
+- **No explicit borrow/lifetime syntax**: none. Ownership is inferred by the
   flow-sensitive pass; there are no `&`, `ref`, or lifetime annotations.
   Shadowing (`let x = 1` then `let x = "text"`) is allowed.
+- **No tuples, maps, or user `Copy`/`Clone`**. Structs/enums containing
+  function-typed fields fail Rust's derives (`Fn` fields are known broken).
+- **Closures are block-bodied only** (no expression-bodied closures). A
+  parenthesized expression supports `.field`, `.method(...)`, and `[index]`,
+  but `(f)(args)` is not a call form; a closure literal has no direct postfix
+  chain and must be bound before calling or accessing fields.
 - **`Int` minimum literal**: `9223372036854775808` is rejected by the lexer,
   so `-9223372036854775808` cannot be written as a literal; use
   `-9223372036854775807 - 1`.
-- **External crates or LLVM backend**: generated code is compiled by `rustc`.
 - **Floats** do not support `%`, and `Float`/`String` values cannot be used
-  where an `Int` is required.
+  where an `Int` is required; there is no implicit numeric conversion.
+- **No `break`, `continue`, `for`, or `loop`**; while loops only.
+- **External crates or LLVM backend**: generated code is compiled by `rustc`.
 
 ## License
 
