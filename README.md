@@ -233,6 +233,51 @@ tests live in `crates/ember-compiler/tests/e2e.rs`; they compile and run the
 examples, check diagnostics via the CLI, and verify exit codes. (There is no
 separate top-level `tests/` directory.)
 
+## Forge toolchain
+
+The sibling [Forge](../FORGE) repository (`forge`) is the project/package CLI
+for Ember. Its `forge check`, `forge build`, and `forge run` commands find and
+invoke `emberc` (via `EMBERC`, `PATH`, next to `forge`, or a sibling
+`EMBER/target/{release,debug}` directory). Build `emberc` first:
+
+```console
+$ cargo build --release -p ember-compiler
+$ emberc build examples/hello/main.emb -o hello
+```
+
+Using `forge` from an Ember project then compiles with `emberc` and writes the
+executable to `target/<optimization>/<name>` (`.exe` on Windows). Set `EMBERC`
+to the full path of `emberc.exe` if it is not on `PATH`.
+
+## VS Code extension
+
+A local VS Code extension for `.emb` files lives in [`editors/vscode/`](editors/vscode).
+It contributes:
+
+- Language id `ember` for `.emb` files with line/block comments, brackets,
+  auto-closing pairs, and indentation rules.
+- A TextMate grammar (`syntaxes/ember.tmLanguage.json`) highlighting keywords,
+  built-in types/builtins, strings/escapes, numbers, comments, operators, and
+  types.
+- Light/dark `.emb` file icons (`icons/ember-light.svg`, `icons/ember-dark.svg`).
+
+For the `vscode-icons` theme, the `.emb` association uses a custom icon at
+`%APPDATA%\Code\User\vsicons-custom-icons\file_type_ember.svg` configured via
+`vsicons.associations.files` in `settings.json`. Run **Icons: Apply Icons
+Customization** from the command palette, then reload the window.
+
+Install the extension without packaging:
+
+```powershell
+$dest = Join-Path $env:USERPROFILE '.vscode\extensions\ember-lang-0.1.0'
+Copy-Item editors\vscode $dest -Recurse -Force
+```
+
+Then run **Developer: Reload Window** in VS Code and open any `.emb` file.
+If another file icon theme is active, `.emb` files use the language icon only
+when that theme has no icon overriding `.emb`; the syntax colors apply either
+way.
+
 ## Status and limitations
 
 Ember is a v0 language and implementation. Notable intentional limits:

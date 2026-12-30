@@ -1,0 +1,39 @@
+{
+  "name": "ember-lang",
+  "displayName": "Ember Language",
+  "description": "Syntax highlighting, language configuration, and file icons for the Ember programming language (.emb).",
+  "version": "0.1.0",
+  "publisher": "ember",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "ember",
+        "aliases": [
+          "Ember",
+          "ember"
+        ],
+        "extensions": [
+          ".emb"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/ember-light.svg",
+          "dark": "./icons/ember-dark.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ember",
+        "scopeName": "source.ember",
+        "path": "./syntaxes/ember.tmLanguage.json"
+      }
+    ]
+  }
+}

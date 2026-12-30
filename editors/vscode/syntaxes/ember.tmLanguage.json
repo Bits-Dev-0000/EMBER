@@ -1,0 +1,122 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Ember",
+  "scopeName": "source.ember",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#builtins" },
+    { "include": "#types" },
+    { "include": "#operators" },
+    { "include": "#punctuation" },
+    { "include": "#identifiers" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.ember",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.ember",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.ember",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            {
+              "name": "constant.character.escape.ember",
+              "match": "\\\\(?:[ntr\\\\\"0])"
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.ember",
+          "match": "\\b[0-9]+\\.[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.decimal.ember",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.ember",
+          "match": "\\b(?:if|else|while|match|return|import)\\b"
+        },
+        {
+          "name": "keyword.other.ember",
+          "match": "\\b(?:fn|let|var|struct|enum|impl|trait|as|for)\\b"
+        },
+        {
+          "name": "constant.language.boolean.ember",
+          "match": "\\b(?:true|false)\\b"
+        },
+        {
+          "name": "variable.language.self.ember",
+          "match": "\\bself\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.ember",
+          "match": "\\b(?:print|print_debug|len|push|spawn|await|channel|send|recv)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.builtin.ember",
+          "match": "\\b(?:Int|Float|Bool|String|Unit|Array|Fn|Channel|Task|Self)\\b"
+        },
+        {
+          "name": "entity.name.type.ember",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.ember",
+          "match": "::|->|=>|==|!=|<=|>=|&&|\\|\\||[+\\-*/%=<>!|]"
+        }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        {
+          "name": "punctuation.ember",
+          "match": "[(){}\\[\\],:;.]"
+        }
+      ]
+    },
+    "identifiers": {
+      "patterns": [
+        {
+          "name": "variable.other.ember",
+          "match": "\\b[a-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    }
+  }
+}
