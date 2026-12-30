@@ -52,7 +52,7 @@ fn rust_type(ty: &Type) -> String {
         Type::String => "String".to_string(),
         Type::Unit => "()".to_string(),
         Type::Array(elem) => format!("Vec<{}>", rust_type(elem)),
-        Type::Struct(name, _) | Type::Enum(name, _) => mangle(name),
+        Type::Struct(..) | Type::Enum(..) => ty.mangled_name(),
         Type::Fn { params, ret } => {
             let ps: Vec<String> = params.iter().map(rust_type).collect();
             format!(

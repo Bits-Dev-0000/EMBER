@@ -183,11 +183,27 @@ or `NO_COLOR` (non-empty) to suppress it.
 | --- | --- | --- |
 | `examples/hello/main.emb` | functions, `String` concatenation, `print` | `Hello, Developer` |
 | `examples/basics/main.emb` | recursion, `if`, `while`, `var`, string building, moves | six lines, ending in `fib works` |
+| `examples/types/main.emb` | primitives, literals, precedence, logic, escapes, shadowing | primitive values and debug forms |
+| `examples/control_flow/main.emb` | `if`/`else if`, `while`, recursion, loop flags | grade, Fibonacci, GCD, pair search |
+| `examples/match/main.emb` | enum patterns, bindings, wildcards, nested variants | shape descriptions and extracted values |
+| `examples/composites/main.emb` | structs, enums, arrays, nested assignment, generic composites | field values and debug forms |
+| `examples/generics/main.emb` | generic functions, structs, enums, inferred type arguments | generic values and unwraps |
+| `examples/traits/main.emb` | traits, inherent methods, `Self`, bounds, receivers | `point`, `5`, `50`, `a rect` |
+| `examples/operators/main.emb` | `Add`/`Sub`/`Mul`/`Eq`/`Ord` operator overloading | vector arithmetic and comparisons |
+| `examples/closures/main.emb` | block-bodied closures, captures, higher-order functions | `15`, `42`, `7`, `10` |
+| `examples/concurrency/main.emb` | `spawn`/`await`, channels, `send`/`recv` | task results and channel messages |
+| `examples/modules/main.emb` | multi-file imports, aliases, cross-module types and traits | `5`, `10`, `point`, `7`, `20` |
+| `examples/memory/main.emb` | Copy vs non-Copy, moves, borrows, reassignment | `10`, `got temp`, `12`, `4` |
+| `examples/fizzbuzz/main.emb` | `while`, `%`, else-if chain | FizzBuzz for `1..15` |
 
 ```console
 $ emberc run examples/hello/main.emb
 $ emberc run examples/basics/main.emb
+$ emberc run examples/modules/main.emb
 ```
+
+See [`examples/README.md`](examples/README.md) for the full index, output
+highlights, and a syntax quick reference.
 
 ## Repository layout
 
@@ -202,8 +218,13 @@ crates/
   ember-codegen/           typed IR → Rust source
   ember-runtime/           print/collection/concurrency runtime (embedded)
   ember-compiler/          module loader, driver library, emberc CLI, e2e tests
-examples/hello/main.emb
-examples/basics/main.emb
+examples/                  runnable example programs and syntax index
+  README.md                example index, output highlights, quick reference
+  hello/main.emb           smallest program
+  basics/main.emb          control flow and recursion tour
+  types/ control_flow/ match/ composites/ generics/ traits/ operators/
+  closures/ concurrency/ memory/ fizzbuzz/
+  modules/                 multi-file imports (lib/math.emb, geo/vec.emb)
 docs/                      language and compiler documentation
 ```
 

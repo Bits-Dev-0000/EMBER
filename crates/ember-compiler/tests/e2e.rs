@@ -223,6 +223,55 @@ fn main() {
 }
 
 #[test]
+fn runs_generic_structs_and_enums() {
+    let dir = temp_dir("generic_composites");
+    let main = write_source(
+        &dir,
+        "main.emb",
+        r#"
+struct Box<T> {
+    value: T,
+}
+
+enum Opt<T> {
+    Some(T),
+    None,
+}
+
+fn wrap<T>(x: T) -> Box<T> {
+    return Box { value: x }
+}
+
+fn unwrap_or<T>(opt: Opt<T>, fallback: T) -> T {
+    var keep = fallback
+    match opt {
+        Opt::Some(v) => { keep = v }
+        Opt::None => { }
+    }
+    return keep
+}
+
+fn main() {
+    print(wrap(4).value)
+    let yes: Opt<String> = Opt::Some("yes")
+    print(unwrap_or(yes, "no"))
+    let none: Opt<Int> = Opt::None
+    print(unwrap_or(none, 5))
+}
+"#,
+    );
+    let output = emberc().arg("run").arg(&main).output().expect("run emberc");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "emberc run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "4\nyes\n5\n");
+}
+
+#[test]
 fn runs_concurrency_program() {
     let dir = temp_dir("concurrency");
     let main = write_source(
