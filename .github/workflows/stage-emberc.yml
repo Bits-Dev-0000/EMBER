@@ -1,0 +1,104 @@
+name: Stage emberc build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/stage-emberc.yml'
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add Windows GNU target
+        run: rustup target add x86_64-pc-windows-gnu
+
+      - name: Build emberc (Windows)
+        run: cargo build --release --target x86_64-pc-windows-gnu --bin emberc
+
+      - name: Save emberc.exe to EMBER-WEB staging
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.EMBER_WEB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TOKEN:-}" ]; then
+            echo "::error::Secret EMBER_WEB_TOKEN is missing in EMBER repo settings."
+            exit 1
+          fi
+          WEB="$GITHUB_WORKSPACE/../ember-web"
+          rm -rf "$WEB"
+          git clone --depth 1 "https://x-access-token:${TOKEN}@github.com/Bits-Dev-0000/EMBER-WEB.git" "$WEB"
+          mkdir -p "$WEB/staging/ember"
+          cp target/x86_64-pc-windows-gnu/release/emberc.exe "$WEB/staging/ember/emberc.exe"
+          cd "$WEB"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add staging/ember/emberc.exe
+          if git diff --cached --quiet; then
+            echo "Staged emberc.exe is unchanged."
+            exit 0
+          fi
+          git commit -m "Stage new emberc.exe build from EMBER ${GITHUB_SHA::7}"
+          for i in 1 2 3 4 5; do
+            if git push origin HEAD:main; then exit 0; fi
+            sleep 5
+            git pull --rebase origin main
+          done
+          echo "::error::Could not push staging file to EMBER-WEB."
+          exit 1
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Add musl target
+        run: rustup target add x86_64-unknown-linux-musl
+
+      - name: Build emberc (Linux musl)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release --target x86_64-unknown-linux-musl --bin emberc
+
+      - name: Save emberc to EMBER-WEB staging
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.EMBER_WEB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TOKEN:-}" ]; then
+            echo "::error::Secret EMBER_WEB_TOKEN is missing in EMBER repo settings."
+            exit 1
+          fi
+          WEB="$GITHUB_WORKSPACE/../ember-web"
+          rm -rf "$WEB"
+          git clone --depth 1 "https://x-access-token:${TOKEN}@github.com/Bits-Dev-0000/EMBER-WEB.git" "$WEB"
+          mkdir -p "$WEB/staging/ember"
+          cp target/x86_64-unknown-linux-musl/release/emberc "$WEB/staging/ember/emberc"
+          chmod 755 "$WEB/staging/ember/emberc"
+          cd "$WEB"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add staging/ember/emberc
+          if git diff --cached --quiet; then
+            echo "Staged emberc is unchanged."
+            exit 0
+          fi
+          git commit -m "Stage new emberc Linux build from EMBER ${GITHUB_SHA::7}"
+          for i in 1 2 3 4 5; do
+            if git push origin HEAD:main; then exit 0; fi
+            sleep 5
+            git pull --rebase origin main
+          done
+          echo "::error::Could not push staging file to EMBER-WEB."
+          exit 1
