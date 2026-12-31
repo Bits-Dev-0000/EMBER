@@ -386,6 +386,18 @@ fn reports_import_cycles_and_missing_modules() {
 }
 
 #[test]
+fn prints_version() {
+    for flag in ["--version", "-V"] {
+        let output = emberc().arg(flag).output().expect("run emberc");
+        assert!(output.status.success(), "emberc {flag} failed");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("emberc {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
+
+#[test]
 fn colored_diagnostics_follow_ember_color() {
     let source = r#"
 fn greet(name: String) -> String {

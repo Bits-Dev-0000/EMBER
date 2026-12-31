@@ -154,6 +154,7 @@ $ emberc build <file.emb> [-o <output>]   # compile to a native executable
 $ emberc run <file.emb>                   # compile, run, and clean up
 $ emberc check <file.emb>                 # parse, type-check, ownership-check
 $ emberc emit-rust <file.emb>             # print the generated Rust source
+$ emberc --version                        # print emberc <version>
 ```
 
 - `build` writes `<file>.exe` on Windows and `<file>` (extension removed) on

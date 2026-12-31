@@ -22,8 +22,9 @@ COMMANDS:
     emit-rust    Print the generated Rust source
 
 OPTIONS:
-    -o <output>  Output path for `build` (default: input path with the executable extension)
-    -h, --help   Show this help
+    -o <output>    Output path for `build` (default: input path with the executable extension)
+    -h, --help     Show this help
+    -V, --version  Print version
 ";
 
 fn main() {
@@ -39,6 +40,10 @@ fn real_main(args: &[String]) -> i32 {
     match command.as_str() {
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
+            0
+        }
+        "-V" | "--version" => {
+            println!("emberc {}", env!("CARGO_PKG_VERSION"));
             0
         }
         "build" => cmd_build(&args[1..]),
