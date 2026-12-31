@@ -433,7 +433,8 @@ fn main() {
     assert_eq!(colored.status.code(), Some(1));
     let colored_err = String::from_utf8_lossy(&colored.stderr);
     assert!(colored_err.contains("\x1b[1;31merror[ownership]\x1b[0m"), "stderr: {colored_err:?}");
-    assert!(colored_err.contains("\x1b[36m--> line 9, column 19\x1b[0m"), "stderr: {colored_err:?}");
+    assert!(colored_err.contains("\x1b[36m--> "), "stderr: {colored_err:?}");
+    assert!(colored_err.contains("moved.emb:9:19"), "stderr: {colored_err:?}");
 
     assert_eq!(plain.status.code(), Some(1));
     let plain_err = String::from_utf8_lossy(&plain.stderr);

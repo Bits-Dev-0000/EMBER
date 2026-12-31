@@ -44,11 +44,14 @@ enum Mode {
 }
 
 fn moved_use(diags: &mut Vec<Diagnostic>, name: &str, span: Span) {
-    diags.push(Diagnostic::new(
-        "ownership",
-        format!("use of moved value `{name}`"),
-        Some(span),
-    ));
+    diags.push(
+        Diagnostic::new(
+            "ownership",
+            format!("use of moved value `{name}`"),
+            Some(span),
+        )
+        .with_help("clone it first with `clone(x)`, assign a new value, or avoid the earlier move"),
+    );
 }
 
 fn check_block(block: &TypedBlock, state: &mut State, diags: &mut Vec<Diagnostic>) {
@@ -336,7 +339,9 @@ fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<D
             | Callee::Builtin(Builtin::Str)
             | Callee::Builtin(Builtin::ToInt)
             | Callee::Builtin(Builtin::ToFloat)
-            | Callee::Builtin(Builtin::Assert) => {
+            | Callee::Builtin(Builtin::Assert)
+            | Callee::Builtin(Builtin::Clone)
+            | Callee::Builtin(Builtin::Std(_)) => {
                 for arg in args {
                     check_expr(arg, state, Mode::Borrow, diags);
                 }

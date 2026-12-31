@@ -111,8 +111,78 @@ fn use_color() -> bool {
     std::io::stderr().is_terminal()
 }
 
-fn report(err: &EmberError) -> i32 {
-    eprintln!("{}", err.render_colored(use_color()));
+/// Render one diagnostic, with a source line and caret when the source can be
+/// read.
+fn render_diagnostic(
+    d: &ember_ast::Diagnostic,
+    fallback: Option<&str>,
+    level: &str,
+    color: bool,
+) -> String {
+    let accent = if level == "warning" { "33" } else { "31" };
+    let mut out = if color {
+        format!(
+            "\x1b[1;{accent}m{level}[{}]\x1b[0m: \x1b[1m{}\x1b[0m",
+            d.phase, d.message
+        )
+    } else {
+        format!("{level}[{}]: {}", d.phase, d.message)
+    };
+    if let Some(s) = d.span {
+        if s.line > 0 {
+            let loc = match &d.file {
+                Some(f) => format!("{}:{}:{}", f, s.line, s.col),
+                None => format!("line {}, column {}", s.line, s.col),
+            };
+            if color {
+                out.push_str(&format!("\n  \x1b[36m--> {loc}\x1b[0m"));
+            } else {
+                out.push_str(&format!("\n  --> {loc}"));
+            }
+            let source = match &d.file {
+                Some(f) => fs::read_to_string(f).ok(),
+                None => fallback.map(|s| s.to_string()),
+            };
+            if let Some(src) = source {
+                if let Some(text) = src.lines().nth((s.line - 1) as usize) {
+                    let gutter = s.line.to_string();
+                    let pad = " ".repeat(gutter.len());
+                    let caret_pad = " ".repeat(s.col.max(1) as usize - 1);
+                    let caret = if color {
+                        format!("\x1b[1;{accent}m^\x1b[0m")
+                    } else {
+                        "^".to_string()
+                    };
+                    out.push_str(&format!(
+                        "\n{pad} |\n{gutter} | {text}\n{pad} | {caret_pad}{caret}"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(help) = &d.help {
+        if color {
+            out.push_str(&format!("\n  \x1b[1;36m= help:\x1b[0m {help}"));
+        } else {
+            out.push_str(&format!("\n  = help: {help}"));
+        }
+    }
+    out
+}
+
+fn report(err: &EmberError, path: Option<&Path>) -> i32 {
+    match err {
+        EmberError::Diagnostics(diags) => {
+            let fallback = path.and_then(|p| fs::read_to_string(p).ok());
+            for d in diags {
+                eprintln!(
+                    "{}",
+                    render_diagnostic(d, fallback.as_deref(), "error", use_color())
+                );
+            }
+        }
+        other => eprintln!("{}", other.render_colored(use_color())),
+    }
     1
 }
 
@@ -134,7 +204,7 @@ fn cmd_build(args: &[String]) -> i32 {
     let output = output.unwrap_or_else(|| default_output(&input));
     match build_file(&input, &output) {
         Ok(()) => 0,
-        Err(err) => report(&err),
+        Err(err) => report(&err, Some(&input)),
     }
 }
 
@@ -195,14 +265,8 @@ fn cmd_fmt(args: &[String]) -> i32 {
     }
 }
 
-fn print_warning(d: &ember_ast::Diagnostic) {
-    match d.span {
-        Some(s) if s.line > 0 => eprintln!(
-            "warning[{}]: {}\n  --> line {}, column {}",
-            d.phase, d.message, s.line, s.col
-        ),
-        _ => eprintln!("warning[{}]: {}", d.phase, d.message),
-    }
+fn print_warning(d: &ember_ast::Diagnostic, fallback: Option<&str>) {
+    eprintln!("{}", render_diagnostic(d, fallback, "warning", use_color()));
 }
 
 fn cmd_check(args: &[String]) -> i32 {
@@ -211,12 +275,13 @@ fn cmd_check(args: &[String]) -> i32 {
         Err(message) => return usage_error(&message),
     };
     let (result, warnings) = check_file_with_warnings(&input);
+    let source = fs::read_to_string(&input).ok();
     for w in &warnings {
-        print_warning(w);
+        print_warning(w, source.as_deref());
     }
     match result {
         Ok(_) => 0,
-        Err(err) => report(&err),
+        Err(err) => report(&err, Some(&input)),
     }
 }
 
@@ -257,17 +322,17 @@ fn cmd_test(args: &[String]) -> i32 {
         ));
         if let Err(err) = build_test_harness_file(path, &exe) {
             let _ = fs::remove_file(&exe);
-            return report(&err);
+            return report(&err, Some(path));
         }
         let output = Command::new(&exe).output();
         let _ = fs::remove_file(&exe);
         let output = match output {
             Ok(o) => o,
             Err(err) => {
-                return report(&EmberError::Io(format!(
-                    "cannot run {}: {err}",
-                    exe.display()
-                )))
+                return report(
+                    &EmberError::Io(format!("cannot run {}: {err}", exe.display())),
+                    None,
+                )
             }
         };
         let file = path.display().to_string().replace('\\', "/");
@@ -311,7 +376,7 @@ fn cmd_doc(args: &[String]) -> i32 {
     for path in &files {
         match doc_file(path) {
             Ok(md) => print!("{md}"),
-            Err(err) => return report(&err),
+            Err(err) => return report(&err, Some(path)),
         }
     }
     0
@@ -327,7 +392,7 @@ fn cmd_emit_rust(args: &[String]) -> i32 {
             print!("{rust}");
             0
         }
-        Err(err) => report(&err),
+        Err(err) => report(&err, Some(&input)),
     }
 }
 
@@ -349,13 +414,16 @@ fn cmd_run(args: &[String]) -> i32 {
     ));
 
     if let Err(err) = build_file(&input, &exe) {
-        return report(&err);
+        return report(&err, Some(&input));
     }
 
     let status = Command::new(&exe).status();
     let _ = fs::remove_file(&exe);
     match status {
         Ok(status) => status.code().unwrap_or(1),
-        Err(err) => report(&EmberError::Io(format!("cannot run {}: {err}", exe.display()))),
+        Err(err) => report(
+            &EmberError::Io(format!("cannot run {}: {err}", exe.display())),
+            None,
+        ),
     }
 }

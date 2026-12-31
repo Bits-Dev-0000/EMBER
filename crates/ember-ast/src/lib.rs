@@ -36,11 +36,36 @@ pub struct Diagnostic {
     pub phase: &'static str,
     pub message: String,
     pub span: Option<Span>,
+    /// Source file for diagnostics that came from a file.
+    pub file: Option<String>,
+    /// Optional suggestion shown after the message.
+    pub help: Option<String>,
 }
 
 impl Diagnostic {
     pub fn new(phase: &'static str, message: impl Into<String>, span: Option<Span>) -> Self {
-        Self { phase, message: message.into(), span }
+        Self { phase, message: message.into(), span, file: None, help: None }
+    }
+
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
+    }
+
+    pub fn with_file(mut self, file: impl Into<String>) -> Self {
+        self.file = Some(file.into());
+        self
+    }
+
+    fn location(&self) -> Option<String> {
+        let s = self.span?;
+        if s.line == 0 {
+            return None;
+        }
+        Some(match &self.file {
+            Some(f) => format!("{}:{}:{}", f, s.line, s.col),
+            None => format!("line {}, column {}", s.line, s.col),
+        })
     }
 
     /// Render with ANSI colors when `color` is true; the plain text is the
@@ -49,28 +74,29 @@ impl Diagnostic {
         if !color {
             return self.to_string();
         }
-        match self.span {
-            Some(s) if s.line > 0 => format!(
-                "\x1b[1;31merror[{}]\x1b[0m: \x1b[1m{}\x1b[0m\n  \x1b[36m--> line {}, column {}\x1b[0m",
-                self.phase, self.message, s.line, s.col
-            ),
-            _ => format!(
-                "\x1b[1;31merror[{}]\x1b[0m: \x1b[1m{}\x1b[0m",
-                self.phase, self.message
-            ),
+        let mut out = format!(
+            "\x1b[1;31merror[{}]\x1b[0m: \x1b[1m{}\x1b[0m",
+            self.phase, self.message
+        );
+        if let Some(loc) = self.location() {
+            out.push_str(&format!("\n  \x1b[36m--> {loc}\x1b[0m"));
         }
+        if let Some(help) = &self.help {
+            out.push_str(&format!("\n  \x1b[1;36m= help:\x1b[0m {help}"));
+        }
+        out
     }
 }
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.span {
-            Some(s) if s.line > 0 => write!(
-                f,
-                "error[{}]: {}\n  --> line {}, column {}",
-                self.phase, self.message, s.line, s.col
-            ),
-            _ => write!(f, "error[{}]: {}", self.phase, self.message),
+        write!(f, "error[{}]: {}", self.phase, self.message)?;
+        if let Some(loc) = self.location() {
+            write!(f, "\n  --> {loc}")?;
         }
+        if let Some(help) = &self.help {
+            write!(f, "\n  = help: {help}")?;
+        }
+        Ok(())
     }
 }

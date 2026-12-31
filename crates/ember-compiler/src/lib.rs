@@ -9,6 +9,8 @@
 //! `import "lib/math.emb" as m` loads `lib/math.emb`, and `import geo::vec`
 //! loads `geo/vec.emb` (optionally `as alias`). Each file is loaded once.
 
+mod std_lib;
+
 use ember_ast::{
     Block, Diagnostic, ElseBranch, EnumDecl, Expr, ExprKind, FnDecl, ForIter, IfStmt, ImplDecl,
     ImportDecl, Pattern, PatternKind, Program, Span, Stmt, StructDecl, TraitDecl, TypeExpr,
@@ -86,7 +88,7 @@ pub fn check(source: &str) -> Result<TypedProgram, EmberError> {
 
 /// Like [`check`], for a program file. Imports resolve relative to the file.
 pub fn check_file(path: &Path) -> Result<TypedProgram, EmberError> {
-    check_program(load_file(path)?)
+    check_file_with_warnings(path).0
 }
 
 fn check_program(program: Program) -> Result<TypedProgram, EmberError> {
@@ -107,14 +109,44 @@ fn check_program_with_warnings(
     }
 }
 
+fn tag_file(err: EmberError, path: &Path) -> EmberError {
+    let file = path.display().to_string().replace('\\', "/");
+    match err {
+        EmberError::Diagnostics(diags) => EmberError::Diagnostics(tag_diags(diags, &file)),
+        other => other,
+    }
+}
+
+fn tag_diags(diags: Vec<Diagnostic>, file: &str) -> Vec<Diagnostic> {
+    diags
+        .into_iter()
+        .map(|d| {
+            if d.file.is_none() {
+                d.with_file(file.to_string())
+            } else {
+                d
+            }
+        })
+        .collect()
+}
+
 /// Like [`check_file`], and also return non-fatal warnings.
 pub fn check_file_with_warnings(
     path: &Path,
 ) -> (Result<TypedProgram, EmberError>, Vec<Diagnostic>) {
-    match load_file(path) {
+    let file = path.display().to_string().replace('\\', "/");
+    let (result, warnings) = match load_file(path) {
         Ok(program) => check_program_with_warnings(program),
         Err(err) => (Err(err), Vec::new()),
-    }
+    };
+    let result = match result {
+        Ok(t) => Ok(t),
+        Err(EmberError::Diagnostics(diags)) => {
+            Err(EmberError::Diagnostics(tag_diags(diags, &file)))
+        }
+        Err(other) => Err(other),
+    };
+    (result, tag_diags(warnings, &file))
 }
 
 /// Build a Rust test harness for `path` at `output`: `main` runs every
@@ -144,7 +176,7 @@ pub fn build_test_harness_file(path: &Path, output: &Path) -> Result<(), EmberEr
 pub fn doc_file(path: &Path) -> Result<String, EmberError> {
     let source = fs::read_to_string(path)
         .map_err(|e| EmberError::Io(format!("cannot read {}: {e}", path.display())))?;
-    let program = parse(&source)?;
+    let program = parse(&source).map_err(|e| tag_file(e, path))?;
     let lines: Vec<&str> = source.lines().collect();
     let mut out = String::new();
     out.push_str(&format!("## `{}`\n\n", path.display().to_string().replace('\\', "/")));
@@ -277,7 +309,7 @@ fn load_source(source: &str, dir: &Path) -> Result<Program, EmberError> {
 fn load_file(path: &Path) -> Result<Program, EmberError> {
     let source = fs::read_to_string(path)
         .map_err(|e| EmberError::Io(format!("cannot read {}: {e}", path.display())))?;
-    let mut root = parse(&source)?;
+    let mut root = parse(&source).map_err(|e| tag_file(e, path))?;
     flatten(path, "", &mut root)
 }
 
@@ -328,9 +360,12 @@ impl Loader {
                 origin,
             )]));
         }
-        let source = fs::read_to_string(path)
-            .map_err(|e| EmberError::Io(format!("cannot read {}: {e}", path.display())))?;
-        let mut program = parse(&source)?;
+        let source = match std_lib::virtual_source(path) {
+            Some(src) => src.to_string(),
+            None => fs::read_to_string(path)
+                .map_err(|e| EmberError::Io(format!("cannot read {}: {e}", path.display())))?,
+        };
+        let mut program = parse(&source).map_err(|e| tag_file(e, path))?;
 
         self.in_progress.push(canon.clone());
         let result = self.load_parsed(path, prefix, &mut program, out);
@@ -362,18 +397,39 @@ impl Loader {
         let mut imports: Vec<(Vec<String>, String)> = Vec::new();
 
         for imp in program.imports.iter() {
-            let (candidate, default_alias) = import_candidate(dir, imp);
-            if !candidate.is_file() {
-                return Err(EmberError::Diagnostics(vec![Diagnostic::new(
-                    "import",
-                    format!(
-                        "cannot find module `{}` (looked for {})",
-                        imp.path,
-                        candidate.display()
-                    ),
-                    Some(imp.span),
-                )]));
-            }
+            let (candidate, default_alias) = if let Some(std_name) = std_import_name(imp) {
+                (
+                    PathBuf::from("<std>").join(format!("{std_name}.emb")),
+                    std_name,
+                )
+            } else {
+                if imp.path.starts_with("std::") || imp.path.starts_with("std/") {
+                    return Err(EmberError::Diagnostics(vec![Diagnostic::new(
+                        "import",
+                        format!(
+                            "unknown standard-library module `{}` (available: {})",
+                            imp.path,
+                            std_lib::STD_MODULES.join(", ")
+                        ),
+                        Some(imp.span),
+                    )
+                    .with_file(path.display().to_string().replace('\\', "/"))]));
+                }
+                let (candidate, default_alias) = import_candidate(dir, imp);
+                if !candidate.is_file() {
+                    return Err(EmberError::Diagnostics(vec![Diagnostic::new(
+                        "import",
+                        format!(
+                            "cannot find module `{}` (looked for {})",
+                            imp.path,
+                            candidate.display()
+                        ),
+                        Some(imp.span),
+                    )
+                    .with_file(path.display().to_string().replace('\\', "/"))]));
+                }
+                (candidate, default_alias)
+            };
             let alias = alias_ident(imp.alias.as_deref().unwrap_or(&default_alias));
             let child_prefix = if prefix.is_empty() {
                 alias.clone()
@@ -408,6 +464,22 @@ impl Loader {
         out.traits.append(&mut program.traits);
         out.impls.append(&mut program.impls);
         Ok(())
+    }
+}
+
+/// Return the standard-library module name for `import std::name` or
+/// `import "std/name.emb"`.
+fn std_import_name(imp: &ImportDecl) -> Option<String> {
+    let raw = if imp.is_path {
+        let rest = imp.path.strip_prefix("std/")?;
+        rest.strip_suffix(".emb").unwrap_or(rest).to_string()
+    } else {
+        imp.path.strip_prefix("std::")?.to_string()
+    };
+    if std_lib::std_source(&raw).is_some() {
+        Some(raw)
+    } else {
+        None
     }
 }
 

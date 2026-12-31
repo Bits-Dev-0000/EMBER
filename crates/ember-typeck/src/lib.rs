@@ -48,12 +48,50 @@ fn diag(message: impl Into<String>, span: Span) -> Diagnostic {
     Diagnostic::new("type", message, Some(span))
 }
 
+fn builtin_enum_decl(name: &str, generics: &[&str], variants: &[(&str, &[&str])]) -> EnumDecl {
+    let sp = Span::default();
+    EnumDecl {
+        name: name.to_string(),
+        name_span: sp,
+        generics: generics
+            .iter()
+            .map(|g| GenericParam {
+                name: (*g).to_string(),
+                bounds: Vec::new(),
+                span: sp,
+            })
+            .collect(),
+        variants: variants
+            .iter()
+            .map(|(v, fields)| VariantDecl {
+                name: (*v).to_string(),
+                name_span: sp,
+                fields: fields.iter().map(|f| TypeExpr::plain(*f, sp)).collect(),
+                span: sp,
+            })
+            .collect(),
+        span: sp,
+    }
+}
+
+/// True when the pattern matches every value of its type (bindings, wildcards,
+/// and variant patterns whose fields are all irrefutable).
+fn pattern_is_irrefutable(p: &TypedPattern) -> bool {
+    match &p.kind {
+        TypedPatternKind::Wildcard | TypedPatternKind::Binding { .. } => true,
+        TypedPatternKind::Variant { fields, .. } => {
+            fields.iter().all(pattern_is_irrefutable)
+        }
+    }
+}
+
 fn is_builtin_fn(name: &str) -> bool {
-    matches!(
-        name,
-        "print" | "print_debug" | "len" | "push" | "spawn" | "await" | "channel" | "send" | "recv"
-            | "close" | "str" | "to_int" | "to_float" | "assert"
-    )
+    std_builtin_index(name).is_some()
+        || matches!(
+            name,
+            "print" | "print_debug" | "len" | "push" | "spawn" | "await" | "channel" | "send" | "recv"
+                | "close" | "str" | "to_int" | "to_float" | "assert" | "clone"
+        )
 }
 
 fn is_builtin_trait(name: &str) -> bool {
@@ -89,6 +127,8 @@ struct Checker {
     structs_src: HashMap<String, StructDecl>,
     enums_src: HashMap<String, EnumDecl>,
     traits: HashSet<String>,
+    trait_decls: HashMap<String, TraitDecl>,
+    trait_impls: HashSet<(Type, String)>,
 
     /// Signatures of concrete functions (top-level, impl methods, synthetic).
     sigs: HashMap<String, FnSig>,
@@ -122,6 +162,8 @@ impl Checker {
             structs_src: HashMap::new(),
             enums_src: HashMap::new(),
             traits: HashSet::new(),
+            trait_decls: HashMap::new(),
+            trait_impls: HashSet::new(),
             sigs: HashMap::new(),
             generic_fns: HashMap::new(),
             methods: HashMap::new(),
@@ -152,7 +194,10 @@ impl Checker {
         }
         for t in &program.traits {
             self.traits.insert(t.name.clone());
+            self.trait_decls.insert(t.name.clone(), t.clone());
         }
+        self.add_builtin_enums();
+        self.validate_generic_bounds(program);
 
         // Instantiate every declaration once with placeholder arguments. This
         // validates field/variant types and detects recursive declarations even
@@ -195,12 +240,15 @@ impl Checker {
         }
 
         for imp in &program.impls {
+            let mut trait_known = false;
             if let Some(tn) = &imp.trait_name {
                 if !self.traits.contains(tn) && !is_builtin_trait(tn) {
                     self.diags.push(diag(
                         format!("unknown trait `{tn}`"),
                         imp.trait_span.unwrap_or(imp.span),
                     ));
+                } else {
+                    trait_known = true;
                 }
             }
             let target = self.resolve_type_expr(
@@ -208,6 +256,30 @@ impl Checker {
                 &HashMap::new(),
                 None,
             );
+            if let Some(tn) = &imp.trait_name {
+                if trait_known {
+                    if !self.trait_impls.insert((target.clone(), tn.clone())) {
+                        self.diags.push(
+                            diag(
+                                format!(
+                                    "conflicting trait implementation: `impl {tn} for {}` is already defined",
+                                    imp.type_name
+                                ),
+                                imp.trait_span.unwrap_or(imp.span),
+                            )
+                            .with_help("keep only one impl block for this trait and type"),
+                        );
+                    } else {
+                        self.validate_trait_impl(
+                            tn,
+                            &imp.type_name,
+                            &target,
+                            &imp.methods,
+                            imp.trait_span.unwrap_or(imp.span),
+                        );
+                    }
+                }
+            }
             for m in &imp.methods {
                 if !m.generics.is_empty() {
                     self.diags.push(diag(
@@ -281,6 +353,194 @@ impl Checker {
                     *field = infer.concrete(field);
                 }
             }
+        }
+    }
+
+    /// Add the built-in generic enums `Option<T>` and `Result<T, E>` unless a
+    /// program declares an enum with the same name.
+    fn add_builtin_enums(&mut self) {
+        for decl in [
+            builtin_enum_decl("Option", &["T"], &[("Some", &["T"]), ("None", &[])]),
+            builtin_enum_decl(
+                "Result",
+                &["T", "E"],
+                &[("Ok", &["T"]), ("Err", &["E"])],
+            ),
+        ] {
+            self.enums_src.entry(decl.name.clone()).or_insert(decl);
+        }
+    }
+
+    fn validate_generic_bounds(&mut self, program: &Program) {
+        let check = |generics: &[GenericParam], diags: &mut Vec<Diagnostic>| {
+            for g in generics {
+                for b in &g.bounds {
+                    if !self.traits.contains(b) && !is_builtin_trait(b) {
+                        diags.push(
+                            diag(
+                                format!("unknown trait `{b}` in bound for `{}`", g.name),
+                                g.span,
+                            )
+                            .with_help("define the trait or remove the bound"),
+                        );
+                    }
+                }
+            }
+        };
+        for f in &program.items {
+            check(&f.generics, &mut self.diags);
+        }
+        for s in &program.structs {
+            check(&s.generics, &mut self.diags);
+        }
+        for e in &program.enums {
+            check(&e.generics, &mut self.diags);
+        }
+    }
+
+    /// Validate `impl Trait for Type`: method names, parameter and return
+    /// types must match the trait declaration, and no declared method may be
+    /// missing.
+    fn validate_trait_impl(
+        &mut self,
+        trait_name: &str,
+        type_name: &str,
+        target: &Type,
+        methods: &[FnDecl],
+        span: Span,
+    ) {
+        if is_builtin_trait(trait_name) {
+            let expected = match trait_name {
+                "Add" => "add",
+                "Sub" => "sub",
+                "Mul" => "mul",
+                "Div" => "div",
+                "Rem" => "rem",
+                "Eq" => "eq",
+                "Ord" => "lt",
+                _ => return,
+            };
+            let mut found = false;
+            for m in methods {
+                if m.name == expected {
+                    found = true;
+                    if m.params.len() != 2 {
+                        self.diags.push(
+                            diag(
+                                format!(
+                                    "method `{expected}` in `impl {trait_name} for {type_name}` must take `self` and one argument"
+                                ),
+                                m.name_span,
+                            ),
+                        );
+                    }
+                    let want = if matches!(trait_name, "Eq" | "Ord") {
+                        Type::Bool
+                    } else {
+                        target.clone()
+                    };
+                    let got = match &m.ret {
+                        Some(te) => {
+                            self.resolve_type_expr(te, &HashMap::new(), Some(target.clone()))
+                        }
+                        None => Type::Unit,
+                    };
+                    if self.infer.concrete(&got) != self.infer.concrete(&want) {
+                        self.diags.push(
+                            diag(
+                                format!(
+                                    "method `{expected}` in `impl {trait_name} for {type_name}` must return `{}`",
+                                    self.infer.concrete(&want)
+                                ),
+                                m.ret.as_ref().map(|r| r.span).unwrap_or(m.name_span),
+                            )
+                            .with_help(format!("return `{}`", self.infer.concrete(&want))),
+                        );
+                    }
+                }
+            }
+            if !found {
+                self.diags.push(
+                    diag(
+                        format!("missing method `{expected}` in `impl {trait_name} for {type_name}`"),
+                        span,
+                    )
+                    .with_help(format!("add `fn {expected}(self, other: Self) -> ...`")),
+                );
+            }
+            return;
+        }
+        let Some(decl) = self.trait_decls.get(trait_name).cloned() else {
+            return;
+        };
+        for tm in &decl.methods {
+            if !methods.iter().any(|m| m.name == tm.name) {
+                self.diags.push(
+                    diag(
+                        format!("missing method `{}` in `impl {trait_name} for {type_name}`", tm.name),
+                        span,
+                    )
+                    .with_help(format!("add `fn {}` inside the impl block", tm.name)),
+                );
+            }
+        }
+        let mut mismatches: Vec<(Span, String)> = Vec::new();
+        for m in methods {
+            let Some(tm) = decl.methods.iter().find(|t| t.name == m.name) else {
+                self.diags.push(
+                    diag(
+                        format!("method `{}` is not declared in trait `{trait_name}`", m.name),
+                        m.name_span,
+                    )
+                    .with_help("remove the method or declare it in the trait"),
+                );
+                continue;
+            };
+            let exp_params: Vec<Type> = tm
+                .params
+                .iter()
+                .map(|p| self.resolve_type_expr(&p.ty, &HashMap::new(), Some(target.clone())))
+                .collect();
+            let exp_ret = match &tm.ret {
+                Some(te) => self.resolve_type_expr(te, &HashMap::new(), Some(target.clone())),
+                None => Type::Unit,
+            };
+            let got_params: Vec<Type> = m
+                .params
+                .iter()
+                .map(|p| self.resolve_type_expr(&p.ty, &HashMap::new(), Some(target.clone())))
+                .collect();
+            let got_ret = match &m.ret {
+                Some(te) => self.resolve_type_expr(te, &HashMap::new(), Some(target.clone())),
+                None => Type::Unit,
+            };
+            let same = exp_params.len() == got_params.len()
+                && exp_params
+                    .iter()
+                    .zip(got_params.iter())
+                    .all(|(a, b)| self.infer.concrete(a) == self.infer.concrete(b))
+                && self.infer.concrete(&exp_ret) == self.infer.concrete(&got_ret);
+            if !same {
+                let fmt_sig = |ps: &[Type], r: &Type, infer: &Infer| {
+                    let names: Vec<String> =
+                        ps.iter().map(|p| infer.concrete(p).name()).collect();
+                    format!("({}) -> {}", names.join(", "), infer.concrete(r).name())
+                };
+                let expected = fmt_sig(&exp_params, &exp_ret, &self.infer);
+                let found = fmt_sig(&got_params, &got_ret, &self.infer);
+                mismatches.push((
+                    m.span,
+                    format!(
+                        "method `{}` does not match trait `{trait_name}`: expected `{expected}`, found `{found}`",
+                        m.name
+                    ),
+                ));
+            }
+        }
+        for (span, message) in mismatches {
+            self.diags.push(
+                diag(message, span).with_help("change the method signature to match the trait"),
+            );
         }
     }
 
@@ -558,17 +818,45 @@ impl Checker {
         let concrete_args: Vec<Type> =
             vars.iter().map(|(_, v)| self.infer.concrete(v)).collect();
         let ret = self.infer.concrete(&ret_ty);
+        let map: HashMap<String, Type> = vars
+            .iter()
+            .map(|(n, _)| n.clone())
+            .zip(concrete_args.iter().cloned())
+            .collect();
+        // Enforce trait bounds on the concrete type arguments.
+        for g in &template.generics {
+            let Some(ty) = map.get(&g.name) else { continue };
+            let ty = self.infer.concrete(ty);
+            for bound in &g.bounds {
+                let known = *bound == "Add"
+                    || *bound == "Sub"
+                    || *bound == "Mul"
+                    || *bound == "Div"
+                    || *bound == "Rem"
+                    || *bound == "Eq"
+                    || *bound == "Ord"
+                    || self.trait_decls.contains_key(bound);
+                if known && !self.trait_impls.contains(&(ty.clone(), bound.clone())) {
+                    self.diags.push(
+                        diag(
+                            format!(
+                                "type `{}` does not implement trait `{bound}` (required by bound `{}: {bound}`)",
+                                ty.name(),
+                                g.name
+                            ),
+                            span,
+                        )
+                        .with_help(format!("implement `impl {bound} for {}`", ty.name())),
+                    );
+                }
+            }
+        }
         let mut name = template.name.clone();
         for a in &concrete_args {
             name.push_str("__");
             name.push_str(&a.mangled_name());
         }
         if !self.sigs.contains_key(&name) {
-            let map: HashMap<String, Type> = vars
-                .iter()
-                .map(|(n, _)| n.clone())
-                .zip(concrete_args.iter().cloned())
-                .collect();
             let mut decl = template.clone();
             decl.name = name.clone();
             decl.generics.clear();
@@ -593,14 +881,21 @@ impl Checker {
             }
             return None;
         }
-        let mut found = None;
+        let mut found: Option<(String, String)> = None;
         for decl in self.enums_src.values() {
-            if decl.variants.iter().any(|x| x.name == name) {
-                if found.is_some() {
-                    // Ambiguous unqualified variant; keep the first.
-                    break;
+            if !decl.variants.iter().any(|x| x.name == name) {
+                continue;
+            }
+            let is_builtin = decl.name == "Option" || decl.name == "Result";
+            match &found {
+                None => found = Some((decl.name.clone(), name.to_string())),
+                Some((existing, _)) => {
+                    let existing_builtin = existing == "Option" || existing == "Result";
+                    // Prefer a user enum over the built-in Option/Result.
+                    if existing_builtin && !is_builtin {
+                        found = Some((decl.name.clone(), name.to_string()));
+                    }
                 }
-                found = Some((decl.name.clone(), name.to_string()));
             }
         }
         found
@@ -949,13 +1244,43 @@ impl Checker {
         let Type::Enum(enum_name, _) = concrete else { return };
         let Some(decl) = self.enums_src.get(&enum_name) else { return };
         let mut covered: HashSet<String> = HashSet::new();
+        let mut catch_all = false;
         for arm in arms {
+            if catch_all {
+                self.warnings.push(
+                    diag(
+                        "unreachable match arm: an earlier arm already covers every value",
+                        arm.span,
+                    )
+                    .with_help("remove this arm or move it before the earlier catch-all arm"),
+                );
+                continue;
+            }
             match &arm.pattern.kind {
-                TypedPatternKind::Wildcard | TypedPatternKind::Binding { .. } => return,
+                TypedPatternKind::Wildcard | TypedPatternKind::Binding { .. } => {
+                    catch_all = true;
+                }
                 TypedPatternKind::Variant { variant, .. } => {
-                    covered.insert(variant.clone());
+                    let irrefutable = pattern_is_irrefutable(&arm.pattern);
+                    if irrefutable && covered.contains(variant) {
+                        self.warnings.push(
+                            diag(
+                                format!(
+                                    "unreachable match arm: `{enum_name}::{variant}` is already covered"
+                                ),
+                                arm.span,
+                            )
+                            .with_help("remove this duplicate arm"),
+                        );
+                    }
+                    if irrefutable {
+                        covered.insert(variant.clone());
+                    }
                 }
             }
+        }
+        if catch_all {
+            return;
         }
         let missing: Vec<String> = decl
             .variants
@@ -964,10 +1289,13 @@ impl Checker {
             .map(|v| format!("`{enum_name}::{}`", v.name))
             .collect();
         if !missing.is_empty() {
-            self.warnings.push(diag(
-                format!("non-exhaustive `match`: missing {}", missing.join(", ")),
-                span,
-            ));
+            self.warnings.push(
+                diag(
+                    format!("non-exhaustive `match`: missing {}", missing.join(", ")),
+                    span,
+                )
+                .with_help("add the missing arms or a `_ => { }` arm"),
+            );
         }
     }
 
@@ -1094,10 +1422,13 @@ impl Checker {
                 self.diags
                     .push(diag(format!("cannot assign to captured variable `{name}`"), target.span));
             } else if !info.mutable {
-                self.diags.push(diag(
-                    format!("cannot assign to immutable variable `{name}`; declare it with `var`"),
-                    target.span,
-                ));
+                self.diags.push(
+                    diag(
+                        format!("cannot assign to immutable variable `{name}`; declare it with `var`"),
+                        target.span,
+                    )
+                    .with_help("change `let` to `var` where the variable is declared"),
+                );
             }
             if !self.infer.unify(&info.ty, &value.ty) {
                 self.diags.push(diag(
@@ -1129,10 +1460,13 @@ impl Checker {
                 self.diags
                     .push(diag(format!("cannot assign to captured variable `{root}`"), target.span));
             } else if !info.mutable {
-                self.diags.push(diag(
-                    format!("cannot assign to immutable variable `{root}`; declare it with `var`"),
-                    target.span,
-                ));
+                self.diags.push(
+                    diag(
+                        format!("cannot assign to immutable variable `{root}`; declare it with `var`"),
+                        target.span,
+                    )
+                    .with_help("change `let` to `var` where the variable is declared"),
+                );
             }
         }
 
@@ -1857,7 +2191,10 @@ impl Checker {
             return self.construct_variant(&enum_name, &variant, typed_args, span);
         }
 
-        self.diags.push(diag(format!("undefined function `{name}`"), name_span));
+        self.diags.push(
+            diag(format!("undefined function `{name}`"), name_span)
+                .with_help("check the spelling or define the function at the top level"),
+        );
         TypedExpr {
             kind: TypedExprKind::Call {
                 callee: Callee::User(name.to_string()),
@@ -2239,12 +2576,202 @@ impl Checker {
                 }
                 Type::Unit
             }
+            Builtin::Clone => {
+                let mut result = Type::Unit;
+                if n != 1 {
+                    self.diags
+                        .push(diag(format!("`clone` expects 1 argument, found {n}"), span));
+                } else {
+                    if matches!(self.infer.resolve(&args[0].ty), Type::Task(_)) {
+                        self.diags.push(diag(
+                            "`clone` cannot clone a `Task` value",
+                            args[0].span,
+                        ));
+                    }
+                    result = args[0].ty.clone();
+                }
+                result
+            }
+            Builtin::Std(id) => self.check_std_builtin(id, &args, span),
         };
         self.typed(
             TypedExprKind::Call { callee: Callee::Builtin(builtin), args },
             result,
             span,
         )
+    }
+
+    fn std_option(&mut self, inner: Type, span: Span) -> Type {
+        self.ensure_enum("Option", vec![inner], span)
+    }
+
+    fn std_result(&mut self, ok: Type, err: Type, span: Span) -> Type {
+        self.ensure_enum("Result", vec![ok, err], span)
+    }
+
+    /// Check a call to a native standard-library builtin and return its type.
+    fn check_std_builtin(&mut self, id: u16, args: &[TypedExpr], span: Span) -> Type {
+        let sname = std_builtin_name(id);
+        let (params, ret): (Vec<Type>, Type) = match sname {
+            "std_fs_read" => (
+                vec![Type::String],
+                self.std_result(Type::String, Type::String, span),
+            ),
+            "std_fs_write" | "std_fs_append" => (
+                vec![Type::String, Type::String],
+                self.std_result(Type::Int, Type::String, span),
+            ),
+            "std_fs_delete" | "std_fs_create_dir" | "std_fs_create_dir_all"
+            | "std_fs_remove_dir" | "std_fs_remove_dir_all" | "std_fs_copy_file"
+            | "std_fs_rename" | "std_env_set_cwd" => (
+                if matches!(sname, "std_fs_copy_file" | "std_fs_rename") {
+                    vec![Type::String, Type::String]
+                } else {
+                    vec![Type::String]
+                },
+                self.std_result(Type::Bool, Type::String, span),
+            ),
+            "std_fs_exists" | "std_fs_is_dir" | "std_fs_is_file" => {
+                (vec![Type::String], Type::Bool)
+            }
+            "std_fs_list_dir" => (
+                vec![Type::String],
+                self.std_result(Type::Array(Box::new(Type::String)), Type::String, span),
+            ),
+            "std_io_read_line" => (vec![], self.std_option(Type::String, span)),
+            "std_io_read_all" => (vec![], Type::String),
+            "std_io_write" | "std_io_writeln" | "std_io_eprintln" => {
+                (vec![Type::String], Type::Unit)
+            }
+            "std_str_contains" | "std_str_starts_with" | "std_str_ends_with" => {
+                (vec![Type::String, Type::String], Type::Bool)
+            }
+            "std_str_split" => (
+                vec![Type::String, Type::String],
+                Type::Array(Box::new(Type::String)),
+            ),
+            "std_str_join" => (
+                vec![
+                    Type::Array(Box::new(Type::String)),
+                    Type::String,
+                ],
+                Type::String,
+            ),
+            "std_str_replace" => (
+                vec![Type::String, Type::String, Type::String],
+                Type::String,
+            ),
+            "std_str_trim" | "std_str_upper" | "std_str_lower" => {
+                (vec![Type::String], Type::String)
+            }
+            "std_str_index_of" => (vec![Type::String, Type::String], Type::Int),
+            "std_str_repeat" => (vec![Type::String, Type::Int], Type::String),
+            "std_str_substring" => (
+                vec![Type::String, Type::Int, Type::Int],
+                Type::String,
+            ),
+            "std_str_char_at" => (vec![Type::String, Type::Int], Type::String),
+            "std_str_chars" => (
+                vec![Type::String],
+                Type::Array(Box::new(Type::String)),
+            ),
+            "std_str_format" => (
+                vec![
+                    Type::String,
+                    Type::Array(Box::new(Type::String)),
+                ],
+                Type::String,
+            ),
+            "std_env_get" => (vec![Type::String], self.std_option(Type::String, span)),
+            "std_env_set" => (vec![Type::String, Type::String], Type::Unit),
+            "std_env_remove" => (vec![Type::String], Type::Unit),
+            "std_env_vars" | "std_env_args" => {
+                (vec![], Type::Array(Box::new(Type::String)))
+            }
+            "std_env_exit" | "std_time_sleep_ms" => (vec![Type::Int], Type::Unit),
+            "std_env_cwd" => (vec![], Type::String),
+            "std_time_now_ms" | "std_time_now_ns" | "std_time_monotonic_ms"
+            | "std_process_pid" => (vec![], Type::Int),
+            "std_process_run" => (
+                vec![
+                    Type::String,
+                    Type::Array(Box::new(Type::String)),
+                ],
+                self.std_result(Type::Int, Type::String, span),
+            ),
+            "std_process_output" => (
+                vec![
+                    Type::String,
+                    Type::Array(Box::new(Type::String)),
+                ],
+                self.std_result(Type::String, Type::String, span),
+            ),
+            "std_net_tcp_listen" | "std_net_tcp_connect" | "std_net_udp_bind" => (
+                vec![Type::String],
+                self.std_result(Type::Int, Type::String, span),
+            ),
+            "std_net_resolve" => (
+                vec![Type::String],
+                self.std_result(Type::String, Type::String, span),
+            ),
+            "std_net_tcp_accept" => (vec![Type::Int], self.std_option(Type::Int, span)),
+            "std_net_tcp_send" | "std_net_udp_send" => {
+                let params = if sname == "std_net_tcp_send" {
+                    vec![Type::Int, Type::String]
+                } else {
+                    vec![Type::Int, Type::String, Type::String]
+                };
+                (params, self.std_result(Type::Int, Type::String, span))
+            }
+            "std_net_tcp_recv" | "std_net_udp_recv" => (
+                vec![Type::Int, Type::Int],
+                self.std_result(Type::String, Type::String, span),
+            ),
+            "std_net_tcp_close" | "std_net_udp_close" => (vec![Type::Int], Type::Unit),
+            "std_net_tcp_addr" => (vec![Type::Int], Type::String),
+            "std_sync_mutex_new" | "std_sync_atomic_new" => (vec![Type::Int], Type::Int),
+            "std_sync_mutex_get" | "std_sync_atomic_load" => (vec![Type::Int], Type::Int),
+            "std_sync_mutex_set" | "std_sync_atomic_store" => {
+                (vec![Type::Int, Type::Int], Type::Unit)
+            }
+            "std_sync_mutex_add" | "std_sync_atomic_add" | "std_sync_atomic_sub" => {
+                (vec![Type::Int, Type::Int], Type::Int)
+            }
+            "std_sync_atomic_cas" => (vec![Type::Int, Type::Int, Type::Int], Type::Bool),
+            "std_sync_atomic_bool_new" => (vec![Type::Bool], Type::Int),
+            "std_sync_atomic_bool_load" => (vec![Type::Int], Type::Bool),
+            "std_sync_atomic_bool_store" => (vec![Type::Int, Type::Bool], Type::Unit),
+            other => {
+                self.diags.push(diag(format!("unknown standard-library builtin `{other}`"), span));
+                (vec![], Type::Unit)
+            }
+        };
+        if args.len() != params.len() {
+            self.diags.push(diag(
+                format!(
+                    "`{sname}` expects {} argument{}, found {}",
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
+                span,
+            ));
+        } else {
+            for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
+                if !self.infer.unify(param, &arg.ty) {
+                    self.diags.push(diag(
+                        format!(
+                            "mismatched types in argument {} of `{sname}`: expected `{}`, found `{}`",
+                            i + 1,
+                            self.infer.concrete(param),
+                            self.infer.concrete(&arg.ty)
+                        ),
+                        arg.span,
+                    ));
+                }
+            }
+        }
+        ret
     }
 
     fn check_closure(
@@ -2331,6 +2858,9 @@ impl Checker {
 }
 
 fn builtin_of(name: &str) -> Option<Builtin> {
+    if let Some(id) = std_builtin_index(name) {
+        return Some(Builtin::Std(id));
+    }
     Some(match name {
         "print" => Builtin::Print,
         "print_debug" => Builtin::PrintDebug,
@@ -2346,6 +2876,7 @@ fn builtin_of(name: &str) -> Option<Builtin> {
         "to_int" => Builtin::ToInt,
         "to_float" => Builtin::ToFloat,
         "assert" => Builtin::Assert,
+        "clone" => Builtin::Clone,
         _ => return None,
     })
 }
@@ -3469,7 +4000,7 @@ fn main() {
 
     #[test]
     fn generic_structs_and_enums() {
-        let typed = check_src(
+        let _typed = check_src(
             r#"
 struct Box<T> {
     value: T,

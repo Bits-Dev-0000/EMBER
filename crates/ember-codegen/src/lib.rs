@@ -334,6 +334,36 @@ fn emit_place(expr: &TypedExpr, ctx: &HashSet<LocalId>) -> String {
     }
 }
 
+/// Call a native standard-library function. String and array arguments are
+/// passed by reference; `Option` and `Result` results are converted from Rust's
+/// standard types into the generated Ember enum types.
+fn emit_std_call(
+    name: &str,
+    args: &[TypedExpr],
+    expr: &TypedExpr,
+    ctx: &HashSet<LocalId>,
+) -> String {
+    let rargs: Vec<String> = args
+        .iter()
+        .map(|a| match &a.ty {
+            Type::String | Type::Array(_) => format!("&({})", emit_expr(a, ctx)),
+            _ => emit_expr(a, ctx),
+        })
+        .collect();
+    let call = format!("__ember_runtime::{name}({})", rargs.join(", "));
+    match &expr.ty {
+        Type::Enum(en, _) if en == "Option" => {
+            let m = expr.ty.mangled_name();
+            format!("match {call} {{ Some(v) => {m}::Some(v), None => {m}::None }}")
+        }
+        Type::Enum(en, _) if en == "Result" => {
+            let m = expr.ty.mangled_name();
+            format!("match {call} {{ Ok(v) => {m}::Ok(v), Err(e) => {m}::Err(e) }}")
+        }
+        _ => call,
+    }
+}
+
 fn emit_closure(
     params: &[TypedParam],
     ret: &Type,
@@ -527,6 +557,8 @@ fn emit_call(
             Builtin::Str => format!("__ember_runtime::to_str(&({}))", emit_expr(&args[0], ctx)),
             Builtin::ToInt => format!("(({}) as i64)", emit_expr(&args[0], ctx)),
             Builtin::ToFloat => format!("(({}) as f64)", emit_expr(&args[0], ctx)),
+            Builtin::Clone => format!("({}).clone()", emit_expr(&args[0], ctx)),
+            Builtin::Std(id) => emit_std_call(std_builtin_name(*id), &args, expr, ctx),
             Builtin::Assert => {
                 let cond = emit_expr(&args[0], ctx);
                 if args.len() == 2 {
