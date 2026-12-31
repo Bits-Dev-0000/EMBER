@@ -58,7 +58,7 @@
       "patterns": [
         {
           "name": "keyword.control.ember",
-          "match": "\\b(?:if|else|while|match|return|import)\\b"
+          "match": "\\b(?:if|else|while|loop|for|break|continue|match|return|import)\\b"
         },
         {
           "name": "keyword.other.ember",
@@ -78,7 +78,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.ember",
-          "match": "\\b(?:print|print_debug|len|push|spawn|await|channel|send|recv)\\b"
+          "match": "\\b(?:print|print_debug|len|push|spawn|await|channel|send|recv|close|str|to_int|to_float|assert)\\b"
         }
       ]
     },

@@ -16,6 +16,10 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    Loop,
+    For,
+    Break,
+    Continue,
     True,
     False,
     Struct,
@@ -33,6 +37,7 @@ pub enum TokenKind {
     RBracket,
     Comma,
     Dot,
+    DotDot,
     Colon,
     ColonColon,
     Arrow,
@@ -79,6 +84,10 @@ impl TokenKind {
             TokenKind::If => "if",
             TokenKind::Else => "else",
             TokenKind::While => "while",
+            TokenKind::Loop => "loop",
+            TokenKind::For => "for",
+            TokenKind::Break => "break",
+            TokenKind::Continue => "continue",
             TokenKind::True => "true",
             TokenKind::False => "false",
             TokenKind::Struct => "struct",
@@ -95,6 +104,7 @@ impl TokenKind {
             TokenKind::RBracket => "]",
             TokenKind::Comma => ",",
             TokenKind::Dot => ".",
+            TokenKind::DotDot => "..",
             TokenKind::Colon => ":",
             TokenKind::ColonColon => "::",
             TokenKind::Arrow => "->",
@@ -140,6 +150,10 @@ fn keyword(word: &str) -> Option<TokenKind> {
         "if" => TokenKind::If,
         "else" => TokenKind::Else,
         "while" => TokenKind::While,
+        "loop" => TokenKind::Loop,
+        "for" => TokenKind::For,
+        "break" => TokenKind::Break,
+        "continue" => TokenKind::Continue,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         "struct" => TokenKind::Struct,
@@ -349,7 +363,14 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     '[' => TokenKind::LBracket,
                     ']' => TokenKind::RBracket,
                     ',' => TokenKind::Comma,
-                    '.' => TokenKind::Dot,
+                    '.' => {
+                        if lx.peek() == Some('.') {
+                            lx.advance();
+                            TokenKind::DotDot
+                        } else {
+                            TokenKind::Dot
+                        }
+                    }
                     ':' => {
                         if lx.peek() == Some(':') {
                             lx.advance();

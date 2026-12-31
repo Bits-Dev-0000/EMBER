@@ -4,6 +4,7 @@ members = [
     "crates/ember-ast",
     "crates/ember-lexer",
     "crates/ember-parser",
+    "crates/ember-fmt",
     "crates/ember-typeck",
     "crates/ember-ownership",
     "crates/ember-codegen",
@@ -20,6 +21,7 @@ license = "Apache-2.0"
 ember-ast = { path = "crates/ember-ast" }
 ember-lexer = { path = "crates/ember-lexer" }
 ember-parser = { path = "crates/ember-parser" }
+ember-fmt = { path = "crates/ember-fmt" }
 ember-typeck = { path = "crates/ember-typeck" }
 ember-ownership = { path = "crates/ember-ownership" }
 ember-codegen = { path = "crates/ember-codegen" }

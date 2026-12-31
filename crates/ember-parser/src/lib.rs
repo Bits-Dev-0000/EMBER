@@ -347,8 +347,8 @@ impl<'a> Parser<'a> {
         let (first0, first_span0) = self.expect_ident("a trait or type name")?;
         let (first, first_span) = self.finish_qualified(first0, first_span0)?;
         let (trait_name, trait_span, type_name, type_span) =
-            if matches!(&self.peek().kind, TokenKind::Ident(w) if w == "for") {
-                self.bump();
+            if self.eat(&TokenKind::For) {
+                // `impl Trait for Type`
                 let (ty0, tyspan0) = self.expect_ident("a type name")?;
                 let (ty, tyspan) = self.finish_qualified(ty0, tyspan0)?;
                 (Some(first), Some(first_span), ty, tyspan)
@@ -493,6 +493,22 @@ impl<'a> Parser<'a> {
         }
         if self.at(&TokenKind::While) {
             return self.parse_while();
+        }
+        if self.at(&TokenKind::Loop) {
+            return self.parse_loop();
+        }
+        if self.at(&TokenKind::For) {
+            return self.parse_for();
+        }
+        if self.at(&TokenKind::Break) {
+            let kw = self.bump();
+            self.finish_stmt()?;
+            return Ok(Stmt::Break { span: kw.span });
+        }
+        if self.at(&TokenKind::Continue) {
+            let kw = self.bump();
+            self.finish_stmt()?;
+            return Ok(Stmt::Continue { span: kw.span });
         }
         if self.at(&TokenKind::Match) {
             return self.parse_match();
@@ -660,6 +676,41 @@ impl<'a> Parser<'a> {
         let span = kw.span.join(body.span);
         self.finish_stmt()?;
         Ok(Stmt::While { cond, body, span })
+    }
+
+    fn parse_loop(&mut self) -> Result<Stmt, Diagnostic> {
+        let kw = self.expect(&TokenKind::Loop, "`loop`")?;
+        let body = self.parse_block()?;
+        let span = kw.span.join(body.span);
+        self.finish_stmt()?;
+        Ok(Stmt::Loop { body, span })
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt, Diagnostic> {
+        let kw = self.expect(&TokenKind::For, "`for`")?;
+        let (var, var_span) = self.expect_ident("a loop variable name")?;
+        if !matches!(&self.peek().kind, TokenKind::Ident(w) if w == "in") {
+            return Err(self.error(format!(
+                "expected `in` after `for` variable, found {}",
+                self.peek().kind.describe()
+            )));
+        }
+        self.bump(); // `in`
+        let first = self.parse_expr()?;
+        let iter = if self.eat(&TokenKind::DotDot) {
+            let end = self.parse_expr()?;
+            // `0..n` iterates from 0 up to n - 1.
+            if self.eat(&TokenKind::DotDot) {
+                return Err(self.error("range step is not supported; write `a..b`"));
+            }
+            ForIter::Range { start: first, end }
+        } else {
+            ForIter::Array(first)
+        };
+        let body = self.parse_block()?;
+        let span = kw.span.join(body.span);
+        self.finish_stmt()?;
+        Ok(Stmt::For { var, var_span, iter, body, span })
     }
 
     fn parse_expr_or_assign(&mut self) -> Result<Stmt, Diagnostic> {

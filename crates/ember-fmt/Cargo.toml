@@ -1,0 +1,9 @@
+[package]
+name = "ember-fmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ember-ast.workspace = true
+ember-parser.workspace = true

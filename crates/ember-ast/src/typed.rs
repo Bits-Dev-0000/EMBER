@@ -196,6 +196,23 @@ pub enum TypedStmt {
         body: TypedBlock,
         span: Span,
     },
+    Loop {
+        body: TypedBlock,
+        span: Span,
+    },
+    For {
+        id: LocalId,
+        name: String,
+        iter: TypedForIter,
+        body: TypedBlock,
+        span: Span,
+    },
+    Break {
+        span: Span,
+    },
+    Continue {
+        span: Span,
+    },
     Match {
         scrutinee: TypedExpr,
         arms: Vec<TypedMatchArm>,
@@ -216,11 +233,21 @@ impl TypedStmt {
             TypedStmt::Return { span, .. } => *span,
             TypedStmt::If(if_stmt) => if_stmt.span,
             TypedStmt::While { span, .. } => *span,
+            TypedStmt::Loop { span, .. } => *span,
+            TypedStmt::For { span, .. } => *span,
+            TypedStmt::Break { span } => *span,
+            TypedStmt::Continue { span } => *span,
             TypedStmt::Match { span, .. } => *span,
             TypedStmt::Assign { span, .. } => *span,
             TypedStmt::Expr(expr) => expr.span,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypedForIter {
+    Range { start: TypedExpr, end: TypedExpr },
+    Array(TypedExpr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -361,4 +388,9 @@ pub enum Builtin {
     Channel,
     Send,
     Recv,
+    Close,
+    Str,
+    ToInt,
+    ToFloat,
+    Assert,
 }

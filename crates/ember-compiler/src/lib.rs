@@ -10,8 +10,9 @@
 //! loads `geo/vec.emb` (optionally `as alias`). Each file is loaded once.
 
 use ember_ast::{
-    Block, Diagnostic, ElseBranch, EnumDecl, Expr, ExprKind, FnDecl, IfStmt, ImplDecl, ImportDecl,
-    Pattern, PatternKind, Program, Span, Stmt, StructDecl, TraitDecl, TypeExpr, TypedProgram,
+    Block, Diagnostic, ElseBranch, EnumDecl, Expr, ExprKind, FnDecl, ForIter, IfStmt, ImplDecl,
+    ImportDecl, Pattern, PatternKind, Program, Span, Stmt, StructDecl, TraitDecl, TypeExpr,
+    TypedProgram,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -89,9 +90,138 @@ pub fn check_file(path: &Path) -> Result<TypedProgram, EmberError> {
 }
 
 fn check_program(program: Program) -> Result<TypedProgram, EmberError> {
-    let typed = ember_typeck::check(&program).map_err(EmberError::Diagnostics)?;
-    ember_ownership::check(&typed).map_err(EmberError::Diagnostics)?;
-    Ok(typed)
+    check_program_with_warnings(program).0
+}
+
+fn check_program_with_warnings(
+    program: Program,
+) -> (Result<TypedProgram, EmberError>, Vec<Diagnostic>) {
+    let (typed, warnings) = ember_typeck::check_with_warnings(&program);
+    let typed = match typed {
+        Ok(t) => t,
+        Err(diags) => return (Err(EmberError::Diagnostics(diags)), warnings),
+    };
+    match ember_ownership::check(&typed) {
+        Ok(()) => (Ok(typed), warnings),
+        Err(diags) => (Err(EmberError::Diagnostics(diags)), warnings),
+    }
+}
+
+/// Like [`check_file`], and also return non-fatal warnings.
+pub fn check_file_with_warnings(
+    path: &Path,
+) -> (Result<TypedProgram, EmberError>, Vec<Diagnostic>) {
+    match load_file(path) {
+        Ok(program) => check_program_with_warnings(program),
+        Err(err) => (Err(err), Vec::new()),
+    }
+}
+
+/// Build a Rust test harness for `path` at `output`: `main` runs every
+/// zero-argument top-level `test_*` function with a panic catcher.
+pub fn build_test_harness_file(path: &Path, output: &Path) -> Result<(), EmberError> {
+    let mut program = load_file(path)?;
+    // Test files do not need a `main`; the harness provides its own.
+    if !program.items.iter().any(|f| f.name == "main") {
+        program.items.push(FnDecl {
+            name: "main".to_string(),
+            name_span: Span::default(),
+            generics: Vec::new(),
+            params: Vec::new(),
+            ret: None,
+            body: Block { stmts: Vec::new(), span: Span::default() },
+            span: Span::default(),
+        });
+    }
+    let typed = check_program(program)?;
+    let rust = ember_codegen::generate_test_harness(&typed);
+    compile_rust(&rust, output)
+}
+
+/// Parse `path` with the real Ember parser and return markdown documentation
+/// for its top-level functions. Doc comments are the `///` lines directly
+/// above a `fn`.
+pub fn doc_file(path: &Path) -> Result<String, EmberError> {
+    let source = fs::read_to_string(path)
+        .map_err(|e| EmberError::Io(format!("cannot read {}: {e}", path.display())))?;
+    let program = parse(&source)?;
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = String::new();
+    out.push_str(&format!("## `{}`\n\n", path.display().to_string().replace('\\', "/")));
+    if program.items.is_empty() {
+        out.push_str("_No functions._\n\n");
+        return Ok(out);
+    }
+    for f in &program.items {
+        out.push_str(&format!("### `{}`\n\n", fn_signature(f)));
+        let doc = doc_comment_above(&lines, f.name_span.line);
+        if doc.is_empty() {
+            out.push_str("_No documentation._\n\n");
+        } else {
+            for line in doc {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// Collect `///` comment lines directly above a 1-based source line.
+fn doc_comment_above(lines: &[&str], fn_line: u32) -> Vec<String> {
+    let mut doc = Vec::new();
+    let Some(fn_idx) = fn_line.checked_sub(1).map(|n| n as usize) else { return doc };
+    let mut i = fn_idx;
+    while i > 0 {
+        let line = lines[i - 1].trim();
+        if let Some(rest) = line.strip_prefix("///") {
+            let text = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
+            doc.push(text.to_string());
+            i -= 1;
+        } else {
+            break;
+        }
+    }
+    doc.reverse();
+    doc
+}
+
+fn type_expr_text(t: &TypeExpr) -> String {
+    if t.name == "Fn" {
+        let ps: Vec<String> = t.args.iter().map(type_expr_text).collect();
+        let ret = t
+            .ret
+            .as_ref()
+            .map(|r| format!(" -> {}", type_expr_text(r)))
+            .unwrap_or_default();
+        format!("fn({}){}", ps.join(", "), ret)
+    } else if t.args.is_empty() {
+        t.name.clone()
+    } else {
+        let ps: Vec<String> = t.args.iter().map(type_expr_text).collect();
+        format!("{}<{}>", t.name, ps.join(", "))
+    }
+}
+
+fn fn_signature(f: &FnDecl) -> String {
+    let generics = if f.generics.is_empty() {
+        String::new()
+    } else {
+        let ps: Vec<&str> = f.generics.iter().map(|g| g.name.as_str()).collect();
+        format!("<{}>", ps.join(", "))
+    };
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, type_expr_text(&p.ty)))
+        .collect();
+    let ret = f
+        .ret
+        .as_ref()
+        .map(|r| format!(" -> {}", type_expr_text(r)))
+        .unwrap_or_default();
+    format!("fn {}{}({}){}", f.name, generics, params.join(", "), ret)
 }
 
 /// Front end + code generation: return the standalone Rust source for
@@ -602,6 +732,21 @@ impl Rewriter {
                 self.rewrite_expr(cond);
                 self.rewrite_block(body);
             }
+            Stmt::Loop { body, .. } => self.rewrite_block(body),
+            Stmt::For { var, iter, body, .. } => {
+                match iter {
+                    ForIter::Range { start, end } => {
+                        self.rewrite_expr(start);
+                        self.rewrite_expr(end);
+                    }
+                    ForIter::Array(a) => self.rewrite_expr(a),
+                }
+                self.push_scope();
+                self.bind(var);
+                self.rewrite_block(body);
+                self.pop_scope();
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Match { scrutinee, arms, .. } => {
                 self.rewrite_expr(scrutinee);
                 for arm in arms {

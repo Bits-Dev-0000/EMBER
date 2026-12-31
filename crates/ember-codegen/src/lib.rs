@@ -44,6 +44,59 @@ pub fn generate(program: &TypedProgram) -> String {
     out
 }
 
+/// Generate a Rust test harness for `program`: the same code as [`generate`],
+/// but `main` runs each zero-argument `test_*` function inside
+/// `catch_unwind` and prints one machine-readable result line per test.
+///
+/// Result lines have the form `__EMBER_TEST__ ok <name>` or
+/// `__EMBER_TEST__ failed <name> <message>`.
+pub fn generate_test_harness(program: &TypedProgram) -> String {
+    let mut out = String::new();
+    out.push_str(PRELUDE);
+    out.push_str("mod __ember_runtime {\n");
+    for line in RUNTIME_SRC.lines() {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str("    ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("}\n\n");
+
+    for s in &program.structs {
+        emit_struct(s, &mut out);
+    }
+    for e in &program.enums {
+        emit_enum(e, &mut out);
+    }
+    for f in &program.fns {
+        emit_fn(f, &mut out);
+        out.push('\n');
+    }
+
+    let tests: Vec<&TypedFn> = program
+        .fns
+        .iter()
+        .filter(|f| f.name.starts_with("test_") && f.params.is_empty())
+        .collect();
+    out.push_str("fn main() {\n");
+    out.push_str("    std::panic::set_hook(Box::new(|_| {}));\n");
+    for f in &tests {
+        let mangled = mangle(&f.name);
+        out.push_str(&format!("    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ember_{mangled}())) {{\n"));
+        out.push_str(&format!("        Ok(()) => println!(\"__EMBER_TEST__ ok {mangled}\"),\n"));
+        out.push_str(&format!("        Err(payload) => {{\n"));
+        out.push_str("            let msg = if let Some(s) = payload.downcast_ref::<&str>() { s.to_string() } else if let Some(s) = payload.downcast_ref::<String>() { s.clone() } else { \"panic\".to_string() };\n");
+        out.push_str(&format!("            println!(\"__EMBER_TEST__ failed {} {{}}\", msg);\n", mangled));
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
 fn rust_type(ty: &Type) -> String {
     match ty {
         Type::Int => "i64".to_string(),
@@ -153,6 +206,30 @@ fn emit_stmt(stmt: &TypedStmt, indent: usize, ctx: &HashSet<LocalId>, out: &mut 
             emit_block(body, indent + 1, ctx, out);
             line(out, indent, "}");
         }
+        TypedStmt::Loop { body, .. } => {
+            line(out, indent, "loop {");
+            emit_block(body, indent + 1, ctx, out);
+            line(out, indent, "}");
+        }
+        TypedStmt::For { id, name, iter, body, .. } => {
+            let var = local(*id, name);
+            let header = match iter {
+                TypedForIter::Range { start, end } => format!(
+                    "for {var} in ({})..({}) {{",
+                    emit_expr(start, ctx),
+                    emit_expr(end, ctx)
+                ),
+                // Ownership borrows the array, so codegen iterates over a clone.
+                TypedForIter::Array(array) => {
+                    format!("for {var} in ({}).clone() {{", emit_expr(array, ctx))
+                }
+            };
+            line(out, indent, &header);
+            emit_block(body, indent + 1, ctx, out);
+            line(out, indent, "}");
+        }
+        TypedStmt::Break { .. } => line(out, indent, "break;"),
+        TypedStmt::Continue { .. } => line(out, indent, "continue;"),
         TypedStmt::Match { scrutinee, arms, .. } => {
             // Ownership treats `match` as borrowing the scrutinee.
             line(
@@ -446,6 +523,22 @@ fn emit_call(
                 emit_expr(&args[1], ctx)
             ),
             Builtin::Recv => format!("__ember_runtime::recv(&({}))", emit_expr(&args[0], ctx)),
+            Builtin::Close => format!("__ember_runtime::close(&({}))", emit_expr(&args[0], ctx)),
+            Builtin::Str => format!("__ember_runtime::to_str(&({}))", emit_expr(&args[0], ctx)),
+            Builtin::ToInt => format!("(({}) as i64)", emit_expr(&args[0], ctx)),
+            Builtin::ToFloat => format!("(({}) as f64)", emit_expr(&args[0], ctx)),
+            Builtin::Assert => {
+                let cond = emit_expr(&args[0], ctx);
+                if args.len() == 2 {
+                    format!(
+                        "__ember_runtime::assert_cond({}, Some((&({})).as_str()))",
+                        cond,
+                        emit_expr(&args[1], ctx)
+                    )
+                } else {
+                    format!("__ember_runtime::assert_cond({}, None)", cond)
+                }
+            }
         },
         Callee::User(name) => {
             let a: Vec<String> = args.iter().map(|e| emit_expr(e, ctx)).collect();

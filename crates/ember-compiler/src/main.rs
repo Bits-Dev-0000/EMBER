@@ -1,6 +1,9 @@
 //! `emberc` command-line interface.
 
-use ember_compiler::{build_file, check_file, emit_rust_file, EmberError};
+use ember_compiler::{
+    build_file, build_test_harness_file, check_file_with_warnings, doc_file, emit_rust_file,
+    EmberError,
+};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -14,15 +17,22 @@ USAGE:
     emberc run <file.emb>
     emberc check <file.emb>
     emberc emit-rust <file.emb>
+    emberc fmt [--write] <file.emb>...
+    emberc test <file.emb>...
+    emberc doc <file.emb>...
 
 COMMANDS:
     build        Compile a program to a native executable
     run          Compile and run a program
     check        Parse, type-check and ownership-check without compiling
     emit-rust    Print the generated Rust source
+    fmt          Format Ember source files (uses the real Ember parser)
+    test         Compile and run every zero-argument `test_*` function
+    doc          Print markdown docs for top-level functions (`///` comments)
 
 OPTIONS:
     -o <output>    Output path for `build` (default: input path with the executable extension)
+    -w, --write    Write formatted output back to the file(s) in `fmt`
     -h, --help     Show this help
     -V, --version  Print version
 ";
@@ -50,6 +60,9 @@ fn real_main(args: &[String]) -> i32 {
         "run" => cmd_run(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "emit-rust" => cmd_emit_rust(&args[1..]),
+        "fmt" => cmd_fmt(&args[1..]),
+        "test" => cmd_test(&args[1..]),
+        "doc" => cmd_doc(&args[1..]),
         other => usage_error(&format!("unknown command `{other}`")),
     }
 }
@@ -125,15 +138,183 @@ fn cmd_build(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_fmt(args: &[String]) -> i32 {
+    let mut write = false;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for arg in args {
+        if arg == "--write" || arg == "-w" {
+            write = true;
+        } else if arg.starts_with('-') && arg != "-" {
+            return usage_error(&format!("unknown option `{arg}`"));
+        } else {
+            files.push(PathBuf::from(arg));
+        }
+    }
+    if files.is_empty() {
+        return usage_error("missing input file");
+    }
+    if !write && files.len() > 1 {
+        return usage_error("`emberc fmt` prints one file to stdout; use `--write` to format several files");
+    }
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for path in &files {
+        let source = match fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(err) => {
+                eprintln!("warning: {}: skipped, cannot read: {err}", path.display());
+                failed += 1;
+                continue;
+            }
+        };
+        match ember_fmt::format(&source) {
+            Ok(formatted) => {
+                if write {
+                    if formatted != source {
+                        if let Err(err) = fs::write(path, &formatted) {
+                            eprintln!("warning: {}: skipped, cannot write: {err}", path.display());
+                            failed += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    print!("{formatted}");
+                }
+                ok += 1;
+            }
+            Err(diag) => {
+                eprintln!("warning: {}: skipped, {diag}", path.display());
+                failed += 1;
+            }
+        }
+    }
+    if ok == 0 && failed > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn print_warning(d: &ember_ast::Diagnostic) {
+    match d.span {
+        Some(s) if s.line > 0 => eprintln!(
+            "warning[{}]: {}\n  --> line {}, column {}",
+            d.phase, d.message, s.line, s.col
+        ),
+        _ => eprintln!("warning[{}]: {}", d.phase, d.message),
+    }
+}
+
 fn cmd_check(args: &[String]) -> i32 {
     let (input, _) = match parse_args(args, false) {
         Ok(parsed) => parsed,
         Err(message) => return usage_error(&message),
     };
-    match check_file(&input) {
+    let (result, warnings) = check_file_with_warnings(&input);
+    for w in &warnings {
+        print_warning(w);
+    }
+    match result {
         Ok(_) => 0,
         Err(err) => report(&err),
     }
+}
+
+fn collect_files(args: &[String], what: &str) -> Result<Vec<PathBuf>, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for arg in args {
+        if arg.starts_with('-') && arg != "-" {
+            return Err(format!("unknown option `{arg}`"));
+        }
+        files.push(PathBuf::from(arg));
+    }
+    if files.is_empty() {
+        return Err("missing input file".into());
+    }
+    let _ = what;
+    Ok(files)
+}
+
+/// `emberc test <file.emb>...`: build a panic-catching harness for each file
+/// and run every zero-argument top-level `test_*` function. Prints
+/// `test <file>::<name> ... ok` or `... FAILED: <message>` per test.
+fn cmd_test(args: &[String]) -> i32 {
+    let files = match collect_files(args, "test") {
+        Ok(f) => f,
+        Err(message) => return usage_error(&message),
+    };
+    let mut failed_total = 0usize;
+    for path in &files {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let exe = std::env::temp_dir().join(format!(
+            "ember-test-{}-{}{}",
+            std::process::id(),
+            nanos,
+            std::env::consts::EXE_SUFFIX
+        ));
+        if let Err(err) = build_test_harness_file(path, &exe) {
+            let _ = fs::remove_file(&exe);
+            return report(&err);
+        }
+        let output = Command::new(&exe).output();
+        let _ = fs::remove_file(&exe);
+        let output = match output {
+            Ok(o) => o,
+            Err(err) => {
+                return report(&EmberError::Io(format!(
+                    "cannot run {}: {err}",
+                    exe.display()
+                )))
+            }
+        };
+        let file = path.display().to_string().replace('\\', "/");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix("__EMBER_TEST__ ") {
+                let mut parts = rest.splitn(3, ' ');
+                let status = parts.next().unwrap_or("");
+                let name = parts.next().unwrap_or("");
+                let msg = parts.next().unwrap_or("");
+                if status == "ok" {
+                    println!("test {file}::{name} ... ok");
+                } else {
+                    println!("test {file}::{name} ... FAILED: {msg}");
+                    failed_total += 1;
+                }
+            } else {
+                println!("{line}");
+            }
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!("error: test harness for {} failed: {}", path.display(), stderr.trim());
+            return 1;
+        }
+    }
+    if failed_total > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// `emberc doc <file.emb>...`: print markdown for each file's top-level
+/// functions, using the real parser and `///` comments directly above a `fn`.
+fn cmd_doc(args: &[String]) -> i32 {
+    let files = match collect_files(args, "doc") {
+        Ok(f) => f,
+        Err(message) => return usage_error(&message),
+    };
+    for path in &files {
+        match doc_file(path) {
+            Ok(md) => print!("{md}"),
+            Err(err) => return report(&err),
+        }
+    }
+    0
 }
 
 fn cmd_emit_rust(args: &[String]) -> i32 {

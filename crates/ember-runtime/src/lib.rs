@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 use std::fmt::{self, Debug, Display};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -48,6 +49,21 @@ impl<T> EmberLen for Vec<T> {
 /// The `push` builtin: appends one element to an array.
 pub fn push<T>(values: &mut Vec<T>, value: T) {
     values.push(value);
+}
+
+/// The `str` builtin: turns a printable value into a string.
+pub fn to_str<T: Display>(value: &T) -> String {
+    format!("{value}")
+}
+
+/// The `assert` builtin: panics when the condition is false.
+pub fn assert_cond(cond: bool, message: Option<&str>) {
+    if !cond {
+        match message {
+            Some(m) => panic!("{m}"),
+            None => panic!("assertion failed"),
+        }
+    }
 }
 
 /// Handle to a spawned task. Non-Copy in Ember; `join` consumes it.
@@ -104,11 +120,16 @@ pub fn join<T>(mut task: Task<T>) -> T {
 pub struct Channel<T> {
     tx: Arc<Mutex<mpsc::Sender<T>>>,
     rx: Arc<Mutex<mpsc::Receiver<T>>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl<T> Clone for Channel<T> {
     fn clone(&self) -> Self {
-        Self { tx: Arc::clone(&self.tx), rx: Arc::clone(&self.rx) }
+        Self {
+            tx: Arc::clone(&self.tx),
+            rx: Arc::clone(&self.rx),
+            closed: Arc::clone(&self.closed),
+        }
     }
 }
 
@@ -137,11 +158,24 @@ impl<T> PartialOrd for Channel<T> {
 /// The `channel` builtin: creates a fresh channel.
 pub fn channel<T>() -> Channel<T> {
     let (tx, rx) = mpsc::channel();
-    Channel { tx: Arc::new(Mutex::new(tx)), rx: Arc::new(Mutex::new(rx)) }
+    Channel {
+        tx: Arc::new(Mutex::new(tx)),
+        rx: Arc::new(Mutex::new(rx)),
+        closed: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+/// The `close` builtin: marks the channel closed. Later `send` panics; `recv`
+/// drains values that are already queued, then panics.
+pub fn close<T>(channel: &Channel<T>) {
+    channel.closed.store(true, AtomicOrdering::SeqCst);
 }
 
 /// The `send` builtin: sends one value into the channel.
 pub fn send<T>(channel: &Channel<T>, value: T) {
+    if channel.closed.load(AtomicOrdering::SeqCst) {
+        panic!("channel closed");
+    }
     let tx = channel.tx.lock().unwrap();
     tx.send(value).expect("channel closed");
 }
@@ -149,6 +183,9 @@ pub fn send<T>(channel: &Channel<T>, value: T) {
 /// The `recv` builtin: waits for and returns the next value from the channel.
 pub fn recv<T>(channel: &Channel<T>) -> T {
     let rx = channel.rx.lock().unwrap();
+    if channel.closed.load(AtomicOrdering::SeqCst) {
+        return rx.try_recv().expect("channel closed");
+    }
     rx.recv().expect("channel closed")
 }
 

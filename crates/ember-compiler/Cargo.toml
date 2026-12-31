@@ -16,6 +16,7 @@ path = "src/main.rs"
 ember-ast.workspace = true
 ember-lexer.workspace = true
 ember-parser.workspace = true
+ember-fmt.workspace = true
 ember-typeck.workspace = true
 ember-ownership.workspace = true
 ember-codegen.workspace = true

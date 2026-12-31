@@ -19,16 +19,28 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Type-check `program`, producing the typed IR or a list of diagnostics.
 pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
+    check_with_warnings(program).0
+}
+
+/// Like [`check`], and also return non-fatal warnings (for example a
+/// non-exhaustive `match`). Warnings never stop compilation.
+pub fn check_with_warnings(
+    program: &Program,
+) -> (Result<TypedProgram, Vec<Diagnostic>>, Vec<Diagnostic>) {
     let mut c = Checker::new();
     c.run(program);
+    let warnings = std::mem::take(&mut c.warnings);
     if c.diags.is_empty() {
-        Ok(TypedProgram {
-            fns: c.fns,
-            structs: c.instantiated_structs.into_values().collect(),
-            enums: c.instantiated_enums.into_values().collect(),
-        })
+        (
+            Ok(TypedProgram {
+                fns: c.fns,
+                structs: c.instantiated_structs.into_values().collect(),
+                enums: c.instantiated_enums.into_values().collect(),
+            }),
+            warnings,
+        )
     } else {
-        Err(c.diags)
+        (Err(c.diags), warnings)
     }
 }
 
@@ -40,6 +52,7 @@ fn is_builtin_fn(name: &str) -> bool {
     matches!(
         name,
         "print" | "print_debug" | "len" | "push" | "spawn" | "await" | "channel" | "send" | "recv"
+            | "close" | "str" | "to_int" | "to_float" | "assert"
     )
 }
 
@@ -69,6 +82,8 @@ struct CaptureFrame {
 
 struct Checker {
     diags: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
+    loop_depth: usize,
     infer: Infer,
 
     structs_src: HashMap<String, StructDecl>,
@@ -101,6 +116,8 @@ impl Checker {
     fn new() -> Self {
         Checker {
             diags: Vec::new(),
+            warnings: Vec::new(),
+            loop_depth: 0,
             infer: Infer::default(),
             structs_src: HashMap::new(),
             enums_src: HashMap::new(),
@@ -700,6 +717,7 @@ impl Checker {
         self.ret_ty = sig.ret.clone();
         self.current_self = self.fn_self.get(&f.name).cloned();
         self.frames.clear();
+        self.loop_depth = 0;
 
         let mut params = Vec::new();
         for (p, pty) in f.params.iter().zip(sig.params.iter()) {
@@ -798,8 +816,100 @@ impl Checker {
             Stmt::While { cond, body, span } => {
                 let cond = self.check_expr(cond);
                 self.expect_bool(cond.ty.clone(), cond.span, "`while` condition");
+                self.loop_depth += 1;
                 let body = self.check_block(body);
+                self.loop_depth -= 1;
                 TypedStmt::While { cond, body, span: *span }
+            }
+
+            Stmt::Loop { body, span } => {
+                self.loop_depth += 1;
+                let body = self.check_block(body);
+                self.loop_depth -= 1;
+                TypedStmt::Loop { body, span: *span }
+            }
+
+            Stmt::For { var, var_span, iter, body, span } => {
+                let (typed_iter, var_ty) = match iter {
+                    ForIter::Range { start, end } => {
+                        let start = self.check_expr(start);
+                        let end = self.check_expr(end);
+                        if !self.infer.unify(&start.ty, &Type::Int) {
+                            self.diags.push(diag(
+                                format!(
+                                    "`for` range start must be `Int`, found `{}`",
+                                    self.infer.concrete(&start.ty)
+                                ),
+                                start.span,
+                            ));
+                        }
+                        if !self.infer.unify(&end.ty, &Type::Int) {
+                            self.diags.push(diag(
+                                format!(
+                                    "`for` range end must be `Int`, found `{}`",
+                                    self.infer.concrete(&end.ty)
+                                ),
+                                end.span,
+                            ));
+                        }
+                        (TypedForIter::Range { start, end }, Type::Int)
+                    }
+                    ForIter::Array(array) => {
+                        let arr = self.check_expr(array);
+                        let elem = match self.infer.resolve(&arr.ty) {
+                            Type::Array(e) => *e,
+                            Type::Var(_) => {
+                                let e = self.infer.fresh();
+                                self.infer.unify(&arr.ty, &Type::Array(Box::new(e.clone())));
+                                e
+                            }
+                            _ => {
+                                self.diags.push(diag(
+                                    format!(
+                                        "`for` loop expects an array or range, found `{}`",
+                                        self.infer.concrete(&arr.ty)
+                                    ),
+                                    arr.span,
+                                ));
+                                Type::Int
+                            }
+                        };
+                        (TypedForIter::Array(arr), elem)
+                    }
+                };
+                let id = self.fresh_id();
+                self.scopes.push(HashMap::new());
+                self.scopes.last_mut().unwrap().insert(
+                    var.clone(),
+                    LocalInfo {
+                        id,
+                        name: var.clone(),
+                        ty: var_ty,
+                        mutable: false,
+                        frame_depth: self.frames.len(),
+                    },
+                );
+                let _ = var_span;
+                self.loop_depth += 1;
+                let body = self.check_block(body);
+                self.loop_depth -= 1;
+                self.scopes.pop();
+                TypedStmt::For { id, name: var.clone(), iter: typed_iter, body, span: *span }
+            }
+
+            Stmt::Break { span } => {
+                if self.loop_depth == 0 {
+                    self.diags.push(diag("`break` is only allowed inside a loop", *span));
+                }
+                TypedStmt::Break { span: *span }
+            }
+
+            Stmt::Continue { span } => {
+                if self.loop_depth == 0 {
+                    self.diags
+                        .push(diag("`continue` is only allowed inside a loop", *span));
+                }
+                TypedStmt::Continue { span: *span }
             }
 
             Stmt::Match { scrutinee, arms, span } => {
@@ -813,6 +923,7 @@ impl Checker {
                     self.scopes.pop();
                     typed_arms.push(TypedMatchArm { pattern, body, span: arm.span });
                 }
+                self.warn_match_exhaustiveness(&scrut_ty, &typed_arms, *span);
                 TypedStmt::Match { scrutinee, arms: typed_arms, span: *span }
             }
 
@@ -822,6 +933,41 @@ impl Checker {
             }
 
             Stmt::Expr(expr) => TypedStmt::Expr(self.check_expr(expr)),
+        }
+    }
+
+    /// Warn when a `match` on an enum does not cover every variant and has no
+    /// wildcard or binding arm. This is a warning, not an error: old programs
+    /// with a partial `match` still compile.
+    fn warn_match_exhaustiveness(
+        &mut self,
+        scrut_ty: &Type,
+        arms: &[TypedMatchArm],
+        span: Span,
+    ) {
+        let concrete = self.infer.concrete(scrut_ty);
+        let Type::Enum(enum_name, _) = concrete else { return };
+        let Some(decl) = self.enums_src.get(&enum_name) else { return };
+        let mut covered: HashSet<String> = HashSet::new();
+        for arm in arms {
+            match &arm.pattern.kind {
+                TypedPatternKind::Wildcard | TypedPatternKind::Binding { .. } => return,
+                TypedPatternKind::Variant { variant, .. } => {
+                    covered.insert(variant.clone());
+                }
+            }
+        }
+        let missing: Vec<String> = decl
+            .variants
+            .iter()
+            .filter(|v| !covered.contains(&v.name))
+            .map(|v| format!("`{enum_name}::{}`", v.name))
+            .collect();
+        if !missing.is_empty() {
+            self.warnings.push(diag(
+                format!("non-exhaustive `match`: missing {}", missing.join(", ")),
+                span,
+            ));
         }
     }
 
@@ -1997,6 +2143,102 @@ impl Checker {
                     }
                 }
             }
+            Builtin::Close => {
+                if n != 1 {
+                    self.diags
+                        .push(diag(format!("`close` expects 1 argument, found {n}"), span));
+                } else if !matches!(
+                    self.infer.resolve(&args[0].ty),
+                    Type::Channel(_) | Type::Var(_)
+                ) {
+                    self.diags.push(diag(
+                        format!(
+                            "`close` expects a `Channel`, found `{}`",
+                            self.infer.concrete(&args[0].ty)
+                        ),
+                        args[0].span,
+                    ));
+                }
+                Type::Unit
+            }
+            Builtin::Str => {
+                if n != 1 {
+                    self.diags
+                        .push(diag(format!("`str` expects 1 argument, found {n}"), span));
+                } else {
+                    match self.infer.resolve(&args[0].ty) {
+                        Type::Int | Type::Float | Type::Bool | Type::String | Type::Var(_) => {}
+                        _ => {
+                            self.diags.push(diag(
+                                format!(
+                                    "`str` expects `Int`, `Float`, `Bool`, or `String`, found `{}`",
+                                    self.infer.concrete(&args[0].ty)
+                                ),
+                                args[0].span,
+                            ));
+                        }
+                    }
+                }
+                Type::String
+            }
+            Builtin::ToInt => {
+                if n != 1 {
+                    self.diags
+                        .push(diag(format!("`to_int` expects 1 argument, found {n}"), span));
+                } else if !self.infer.unify(&args[0].ty, &Type::Float) {
+                    self.diags.push(diag(
+                        format!(
+                            "`to_int` expects a `Float`, found `{}`",
+                            self.infer.concrete(&args[0].ty)
+                        ),
+                        args[0].span,
+                    ));
+                }
+                Type::Int
+            }
+            Builtin::ToFloat => {
+                if n != 1 {
+                    self.diags
+                        .push(diag(format!("`to_float` expects 1 argument, found {n}"), span));
+                } else if !self.infer.unify(&args[0].ty, &Type::Int) {
+                    self.diags.push(diag(
+                        format!(
+                            "`to_float` expects an `Int`, found `{}`",
+                            self.infer.concrete(&args[0].ty)
+                        ),
+                        args[0].span,
+                    ));
+                }
+                Type::Float
+            }
+            Builtin::Assert => {
+                if n == 0 || n > 2 {
+                    self.diags.push(diag(
+                        format!("`assert` expects 1 or 2 arguments, found {n}"),
+                        span,
+                    ));
+                } else {
+                    if !self.infer.unify(&args[0].ty, &Type::Bool) {
+                        self.diags.push(diag(
+                            format!(
+                                "`assert` expects a `Bool` condition, found `{}`",
+                                self.infer.concrete(&args[0].ty)
+                            ),
+                            args[0].span,
+                        ));
+                    }
+                    if n == 2 && !self.infer.unify(&args[1].ty, &Type::String) {
+                        self.diags.push(diag(
+                            format!(
+                                "`assert` expects a `String` message, found `{}`",
+                                self.infer.concrete(&args[1].ty)
+                            ),
+                            args[1].span,
+                        ));
+                    }
+                }
+                Type::Unit
+            }
         };
         self.typed(
             TypedExprKind::Call { callee: Callee::Builtin(builtin), args },
@@ -2099,6 +2341,11 @@ fn builtin_of(name: &str) -> Option<Builtin> {
         "channel" => Builtin::Channel,
         "send" => Builtin::Send,
         "recv" => Builtin::Recv,
+        "close" => Builtin::Close,
+        "str" => Builtin::Str,
+        "to_int" => Builtin::ToInt,
+        "to_float" => Builtin::ToFloat,
+        "assert" => Builtin::Assert,
         _ => return None,
     })
 }
@@ -2154,10 +2401,38 @@ fn stmt_returns(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Return { .. } => true,
         Stmt::If(if_stmt) => if_returns(if_stmt),
+        // `loop` only leaves through `return` when it has no direct `break`.
+        Stmt::Loop { body, .. } => body_has_return(body) && !block_has_break(body),
         Stmt::Match { arms, .. } => {
             !arms.is_empty() && arms.iter().all(|a| block_returns(&a.body))
         }
         _ => false,
+    }
+}
+
+/// True when this block contains a `break` that belongs to the enclosing loop
+/// (breaks inside nested loops are ignored).
+fn block_has_break(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_has_break)
+}
+
+fn stmt_has_break(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Break { .. } => true,
+        Stmt::If(if_stmt) => if_has_break(if_stmt),
+        Stmt::Match { arms, .. } => arms.iter().any(|a| block_has_break(&a.body)),
+        _ => false,
+    }
+}
+
+fn if_has_break(if_stmt: &IfStmt) -> bool {
+    if block_has_break(&if_stmt.then_block) {
+        return true;
+    }
+    match &if_stmt.else_branch {
+        Some(ElseBranch::Block(block)) => block_has_break(block),
+        Some(ElseBranch::If(inner)) => if_has_break(inner),
+        None => false,
     }
 }
 
@@ -2266,6 +2541,25 @@ fn subst_stmt(stmt: &Stmt, map: &HashMap<String, Type>) -> Stmt {
             body: subst_block(body, map),
             span: *span,
         },
+        Stmt::Loop { body, span } => Stmt::Loop {
+            body: subst_block(body, map),
+            span: *span,
+        },
+        Stmt::For { var, var_span, iter, body, span } => Stmt::For {
+            var: var.clone(),
+            var_span: *var_span,
+            iter: match iter {
+                ForIter::Range { start, end } => ForIter::Range {
+                    start: subst_expr(start, map),
+                    end: subst_expr(end, map),
+                },
+                ForIter::Array(a) => ForIter::Array(subst_expr(a, map)),
+            },
+            body: subst_block(body, map),
+            span: *span,
+        },
+        Stmt::Break { span } => Stmt::Break { span: *span },
+        Stmt::Continue { span } => Stmt::Continue { span: *span },
         Stmt::Match { scrutinee, arms, span } => Stmt::Match {
             scrutinee: subst_expr(scrutinee, map),
             arms: arms
@@ -2409,6 +2703,18 @@ impl<'a> Finalizer<'a> {
                 self.finalize_expr(cond);
                 self.finalize_block(body);
             }
+            TypedStmt::Loop { body, .. } => self.finalize_block(body),
+            TypedStmt::For { iter, body, .. } => {
+                match iter {
+                    TypedForIter::Range { start, end } => {
+                        self.finalize_expr(start);
+                        self.finalize_expr(end);
+                    }
+                    TypedForIter::Array(a) => self.finalize_expr(a),
+                }
+                self.finalize_block(body);
+            }
+            TypedStmt::Break { .. } | TypedStmt::Continue { .. } => {}
             TypedStmt::Match { scrutinee, arms, .. } => {
                 self.finalize_expr(scrutinee);
                 for arm in arms {

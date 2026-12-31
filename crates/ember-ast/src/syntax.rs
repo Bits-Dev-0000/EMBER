@@ -149,6 +149,23 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Loop {
+        body: Block,
+        span: Span,
+    },
+    For {
+        var: String,
+        var_span: Span,
+        iter: ForIter,
+        body: Block,
+        span: Span,
+    },
+    Break {
+        span: Span,
+    },
+    Continue {
+        span: Span,
+    },
     Match {
         scrutinee: Expr,
         arms: Vec<MatchArm>,
@@ -169,11 +186,22 @@ impl Stmt {
             Stmt::Return { span, .. } => *span,
             Stmt::If(if_stmt) => if_stmt.span,
             Stmt::While { span, .. } => *span,
+            Stmt::Loop { span, .. } => *span,
+            Stmt::For { span, .. } => *span,
+            Stmt::Break { span } => *span,
+            Stmt::Continue { span } => *span,
             Stmt::Match { span, .. } => *span,
             Stmt::Assign { span, .. } => *span,
             Stmt::Expr(expr) => expr.span,
         }
     }
+}
+
+/// What a `for` loop iterates over: an integer range `a..b` or an array.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ForIter {
+    Range { start: Expr, end: Expr },
+    Array(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq)]

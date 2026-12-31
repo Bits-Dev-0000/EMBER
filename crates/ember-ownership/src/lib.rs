@@ -77,6 +77,14 @@ fn check_stmt(stmt: &TypedStmt, state: &mut State, diags: &mut Vec<Diagnostic>) 
             }
         }
         TypedStmt::While { cond, body, .. } => check_while(cond, body, state, diags),
+        TypedStmt::Loop { body, .. } => check_loop(body, state, diags),
+        TypedStmt::For { id, iter, body, .. } => check_for(*id, iter, body, state, diags),
+        // Leaving the current path: `break` jumps after the loop and
+        // `continue` jumps to the loop head. A value moved before either stays
+        // moved; the enclosing loop analysis merges it.
+        TypedStmt::Break { .. } | TypedStmt::Continue { .. } => {
+            state.terminated = true;
+        }
         TypedStmt::Match { scrutinee, arms, .. } => {
             let dead = state.terminated;
             check_expr(scrutinee, state, Mode::Borrow, diags);
@@ -201,6 +209,62 @@ fn check_while(
     state.moved = head;
 }
 
+fn check_loop(body: &TypedBlock, state: &mut State, diags: &mut Vec<Diagnostic>) {
+    let base = state.moved.clone();
+    let mut head = base.clone();
+    loop {
+        let mut pass_diags = Vec::new();
+        let mut pass_state = State { moved: head.clone(), terminated: false };
+        check_block(body, &mut pass_state, &mut pass_diags);
+        let mut next = base.clone();
+        if !pass_state.terminated {
+            next.extend(pass_state.moved.iter().copied());
+        }
+        if next == head {
+            diags.extend(pass_diags);
+            break;
+        }
+        head = next;
+    }
+    state.moved = head;
+}
+
+/// A `for` loop observes its range bounds or array once, then binds a fresh
+/// loop variable on every iteration.
+fn check_for(
+    id: LocalId,
+    iter: &TypedForIter,
+    body: &TypedBlock,
+    state: &mut State,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match iter {
+        TypedForIter::Range { start, end } => {
+            check_expr(start, state, Mode::Borrow, diags);
+            check_expr(end, state, Mode::Borrow, diags);
+        }
+        TypedForIter::Array(array) => check_expr(array, state, Mode::Borrow, diags),
+    }
+    let base = state.moved.clone();
+    let mut head = base.clone();
+    loop {
+        let mut pass_diags = Vec::new();
+        let mut pass_state = State { moved: head.clone(), terminated: false };
+        pass_state.moved.remove(&id);
+        check_block(body, &mut pass_state, &mut pass_diags);
+        let mut next = base.clone();
+        if !pass_state.terminated {
+            next.extend(pass_state.moved.iter().copied().filter(|m| *m != id));
+        }
+        if next == head {
+            diags.extend(pass_diags);
+            break;
+        }
+        head = next;
+    }
+    state.moved = head;
+}
+
 /// True when a `String`-typed value is consumed by `+` (concatenation).
 fn consumes_strings(expr: &TypedExpr, mode: Mode) -> bool {
     mode == Mode::Move
@@ -267,7 +331,12 @@ fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<D
             // Read-only builtins borrow their arguments.
             Callee::Builtin(Builtin::Print)
             | Callee::Builtin(Builtin::PrintDebug)
-            | Callee::Builtin(Builtin::Len) => {
+            | Callee::Builtin(Builtin::Len)
+            | Callee::Builtin(Builtin::Close)
+            | Callee::Builtin(Builtin::Str)
+            | Callee::Builtin(Builtin::ToInt)
+            | Callee::Builtin(Builtin::ToFloat)
+            | Callee::Builtin(Builtin::Assert) => {
                 for arg in args {
                     check_expr(arg, state, Mode::Borrow, diags);
                 }

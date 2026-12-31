@@ -21,10 +21,19 @@ version = "0.1.0"
 dependencies = [
  "ember-ast",
  "ember-codegen",
+ "ember-fmt",
  "ember-lexer",
  "ember-ownership",
  "ember-parser",
  "ember-typeck",
+]
+
+[[package]]
+name = "ember-fmt"
+version = "0.1.0"
+dependencies = [
+ "ember-ast",
+ "ember-parser",
 ]
 
 [[package]]
