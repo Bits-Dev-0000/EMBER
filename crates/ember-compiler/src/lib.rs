@@ -534,19 +534,19 @@ impl Loader {
                     )
                     .with_file(path.display().to_string().replace('\\', "/"))]));
                 }
-                let (candidate, default_alias) = import_candidate(dir, imp);
-                if !candidate.is_file() {
+                let (candidates, default_alias) = import_candidates(dir, imp);
+                let Some(candidate) = candidates.iter().find(|c| c.is_file()).cloned() else {
                     return Err(EmberError::Diagnostics(vec![Diagnostic::new(
                         "import",
                         format!(
                             "cannot find module `{}` (looked for {})",
                             imp.path,
-                            candidate.display()
+                            candidates[0].display()
                         ),
                         Some(imp.span),
                     )
                     .with_file(path.display().to_string().replace('\\', "/"))]));
-                }
+                };
                 (candidate, default_alias)
             };
             let alias = alias_ident(imp.alias.as_deref().unwrap_or(&default_alias));
@@ -600,6 +600,30 @@ fn std_import_name(imp: &ImportDecl) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Package roots from `EMBER_DEPS` (set by Forge to `.forge/deps`).
+fn deps_roots() -> Vec<PathBuf> {
+    std::env::var_os("EMBER_DEPS")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default()
+}
+
+/// Candidate files for an import: next to the source first, then in package roots.
+fn import_candidates(dir: &Path, imp: &ImportDecl) -> (Vec<PathBuf>, String) {
+    let (first, alias) = import_candidate(dir, imp);
+    let mut all = vec![first];
+    if !imp.is_path {
+        let segs: Vec<&str> = imp.path.split("::").collect();
+        for root in deps_roots() {
+            let rel: PathBuf = segs.iter().collect();
+            let candidate = root.join(&rel).with_extension("emb");
+            if !all.contains(&candidate) {
+                all.push(candidate);
+            }
+        }
+    }
+    (all, alias)
 }
 
 fn import_candidate(dir: &Path, imp: &ImportDecl) -> (PathBuf, String) {
