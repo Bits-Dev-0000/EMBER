@@ -201,9 +201,21 @@ impl<'a> Formatter<'a> {
 
     fn impl_decl(&mut self, im: &ImplDecl, out: &mut String) {
         let pad = indent_str(0);
+        let generics = if im.generics.is_empty() {
+            String::new()
+        } else {
+            let gs: Vec<String> = im.generics.iter().map(|g| g.name.clone()).collect();
+            format!("<{}>", gs.join(", "))
+        };
+        let type_args = if im.type_args.is_empty() {
+            String::new()
+        } else {
+            let ts: Vec<String> = im.type_args.iter().map(fmt_type).collect();
+            format!("<{}>", ts.join(", "))
+        };
         match &im.trait_name {
-            Some(t) => out.push_str(&format!("{pad}impl {t} for {} {{\n", im.type_name)),
-            None => out.push_str(&format!("{pad}impl {} {{\n", im.type_name)),
+            Some(t) => out.push_str(&format!("{pad}impl{generics} {t} for {}{type_args} {{\n", im.type_name)),
+            None => out.push_str(&format!("{pad}impl{generics} {}{type_args} {{\n", im.type_name)),
         }
         for m in &im.methods {
             self.pending_before(m.span.start, 1, out);
@@ -220,6 +232,11 @@ impl<'a> Formatter<'a> {
             self.stmt(s, indent, out);
             self.trailing_after(self.line_of(s.span().end), out);
         }
+        if let Some(tail) = &b.tail {
+            self.pending_before(tail.span.start, indent, out);
+            out.push_str(&format!("{}{}\n", indent_str(indent), fmt_expr(tail, 0)));
+            self.trailing_after(self.line_of(tail.span.end), out);
+        }
         self.pending_before(b.span.end.saturating_sub(1), indent, out);
     }
 
@@ -233,6 +250,18 @@ impl<'a> Formatter<'a> {
                     None => String::new(),
                 };
                 out.push_str(&format!("{pad}{kw} {name}{ty} = {}\n", fmt_expr(value, 0)));
+            }
+            Stmt::LetTuple { mutable, names, ty, value, .. } => {
+                let kw = if *mutable { "var" } else { "let" };
+                let ty = match ty {
+                    Some(t) => format!(": {}", fmt_type(t)),
+                    None => String::new(),
+                };
+                out.push_str(&format!(
+                    "{pad}{kw} ({}){ty} = {}\n",
+                    names.join(", "),
+                    fmt_expr(value, 0)
+                ));
             }
             Stmt::Return { value, .. } => match value {
                 Some(v) => out.push_str(&format!("{pad}return {}\n", fmt_expr(v, 0))),
@@ -442,10 +471,14 @@ fn fmt_params(params: &[Param]) -> String {
                 && p.ty.name == "Self"
                 && p.ty.args.is_empty()
                 && p.ty.ret.is_none();
-            if bare_self {
+            let base = if bare_self {
                 "self".to_string()
             } else {
                 format!("{}: {}", p.name, fmt_type(&p.ty))
+            };
+            match &p.default {
+                Some(default) => format!("{base} = {}", fmt_expr(default, 0)),
+                None => base,
             }
         })
         .collect();
@@ -463,6 +496,10 @@ fn fmt_type(t: &TypeExpr) -> String {
     }
     if t.name == "Array" && t.args.len() == 1 && t.ret.is_none() {
         return format!("[{}]", fmt_type(&t.args[0]));
+    }
+    if t.name == "Tuple" && t.ret.is_none() {
+        let args: Vec<String> = t.args.iter().map(fmt_type).collect();
+        return format!("({})", args.join(", "));
     }
     let mut s = t.name.clone();
     if !t.args.is_empty() {
@@ -483,6 +520,10 @@ fn fmt_pattern(p: &Pattern) -> String {
                 let fields: Vec<String> = fields.iter().map(fmt_pattern).collect();
                 format!("{name}({})", fields.join(", "))
             }
+        }
+        PatternKind::Tuple(fields) => {
+            let fields: Vec<String> = fields.iter().map(fmt_pattern).collect();
+            format!("({})", fields.join(", "))
         }
     }
 }
@@ -530,10 +571,13 @@ fn fmt_str(s: &str) -> String {
 }
 
 fn fmt_block_inline(b: &Block) -> String {
-    if b.stmts.is_empty() {
+    let mut parts: Vec<String> = b.stmts.iter().map(fmt_stmt_inline).collect();
+    if let Some(tail) = &b.tail {
+        parts.push(fmt_expr(tail, 0));
+    }
+    if parts.is_empty() {
         return "{ }".to_string();
     }
-    let parts: Vec<String> = b.stmts.iter().map(fmt_stmt_inline).collect();
     format!("{{ {} }}", parts.join("; "))
 }
 
@@ -546,6 +590,14 @@ fn fmt_stmt_inline(s: &Stmt) -> String {
                 None => String::new(),
             };
             format!("{kw} {name}{ty} = {}", fmt_expr(value, 0))
+        }
+        Stmt::LetTuple { mutable, names, ty, value, .. } => {
+            let kw = if *mutable { "var" } else { "let" };
+            let ty = match ty {
+                Some(t) => format!(": {}", fmt_type(t)),
+                None => String::new(),
+            };
+            format!("{kw} ({}){ty} = {}", names.join(", "), fmt_expr(value, 0))
         }
         Stmt::Return { value, .. } => match value {
             Some(v) => format!("return {}", fmt_expr(v, 0)),
@@ -592,6 +644,18 @@ fn fmt_if_inline(ifs: &IfStmt) -> String {
     s
 }
 
+fn fmt_if_expr_inline(ie: &IfExpr) -> String {
+    let mut s = format!("if {} {}", fmt_expr(&ie.cond, 0), fmt_block_inline(&ie.then_block));
+    match &ie.else_branch {
+        None => {}
+        Some(ElseExprBranch::Block(b)) => s.push_str(&format!(" else {}", fmt_block_inline(b))),
+        Some(ElseExprBranch::If(inner)) => {
+            s.push_str(&format!(" else {}", fmt_if_expr_inline(inner)))
+        }
+    }
+    s
+}
+
 /// `parent` is the precedence of the enclosing context; 0 means top level.
 fn fmt_expr(e: &Expr, parent: u8) -> String {
     match &e.kind {
@@ -599,9 +663,31 @@ fn fmt_expr(e: &Expr, parent: u8) -> String {
         ExprKind::Float(v) => fmt_float(*v),
         ExprKind::Str(s) => fmt_str(s),
         ExprKind::Bool(b) => b.to_string(),
-        ExprKind::Var(name) => name.clone(),
-        ExprKind::Call { name, args, .. } => format!("{name}({})", fmt_args(args)),
+        ExprKind::Var { name, type_args } => {
+            if type_args.is_empty() {
+                name.clone()
+            } else {
+                let ts: Vec<String> = type_args.iter().map(fmt_type).collect();
+                format!("{name}::<{}>", ts.join(", "))
+            }
+        }
+        ExprKind::Call { name, args, type_args, .. } => {
+            if type_args.is_empty() {
+                format!("{name}({})", fmt_args(args))
+            } else {
+                let ts: Vec<String> = type_args.iter().map(fmt_type).collect();
+                format!("{name}::<{}>({})", ts.join(", "), fmt_args(args))
+            }
+        }
         ExprKind::Array(elems) => format!("[{}]", fmt_args(elems)),
+        ExprKind::Tuple(elems) => {
+            let inner: Vec<String> = elems.iter().map(|e| fmt_expr(e, 0)).collect();
+            if elems.len() == 1 {
+                format!("({},)", inner[0])
+            } else {
+                format!("({})", inner.join(", "))
+            }
+        }
         ExprKind::StructLit { name, fields, .. } => {
             let fields: Vec<String> = fields
                 .iter()
@@ -650,6 +736,8 @@ fn fmt_expr(e: &Expr, parent: u8) -> String {
                 s
             }
         }
+        ExprKind::Try { base } => format!("{}?", fmt_expr(base, 9)),
+        ExprKind::If(ie) => fmt_if_expr_inline(ie),
     }
 }
 

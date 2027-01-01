@@ -12,7 +12,8 @@
 mod std_lib;
 
 use ember_ast::{
-    Block, Diagnostic, ElseBranch, EnumDecl, Expr, ExprKind, FnDecl, ForIter, IfStmt, ImplDecl,
+    Block, Diagnostic, ElseBranch, ElseExprBranch, EnumDecl, Expr, ExprKind, FnDecl, ForIter,
+    IfExpr, IfStmt, ImplDecl,
     ImportDecl, Pattern, PatternKind, Program, Span, Stmt, StructDecl, TraitDecl, TypeExpr,
     TypedProgram,
 };
@@ -161,7 +162,7 @@ pub fn build_test_harness_file(path: &Path, output: &Path) -> Result<(), EmberEr
             generics: Vec::new(),
             params: Vec::new(),
             ret: None,
-            body: Block { stmts: Vec::new(), span: Span::default() },
+            body: Block { stmts: Vec::new(), tail: None, span: Span::default() },
             span: Span::default(),
         });
     }
@@ -282,14 +283,132 @@ pub fn build_file(path: &Path, output: &Path) -> Result<(), EmberError> {
     compile_rust(&rust, output)
 }
 
+/// Like [`build_file`], but reuses a cached executable when the generated
+/// Rust, compiler version, and `rustc` binary are unchanged. Returns `true`
+/// when `rustc` was skipped.
+pub fn build_file_cached(path: &Path, output: &Path) -> Result<bool, EmberError> {
+    let rust = emit_rust_file(path)?;
+    let rustc = find_rustc()?;
+    let key = cache_key(&rust, &rustc);
+    let dir = cache_dir();
+    fs::create_dir_all(&dir).map_err(|e| {
+        EmberError::Io(format!("cannot create cache directory {}: {e}", dir.display()))
+    })?;
+    let cached = dir.join(format!("{key}{}", std::env::consts::EXE_SUFFIX));
+    let reused = cached.is_file();
+    if !reused {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(
+            ".tmp-{}-{}{}",
+            std::process::id(),
+            nanos,
+            std::env::consts::EXE_SUFFIX
+        ));
+        if let Err(err) = compile_rust_with(&rustc, &rust, &tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if fs::rename(&tmp, &cached).is_err() {
+            let _ = fs::remove_file(&tmp);
+            if !cached.is_file() {
+                return Err(EmberError::Io(format!(
+                    "cannot write cache file {}",
+                    cached.display()
+                )));
+            }
+        }
+    }
+    let same_output = match (fs::metadata(output), fs::metadata(&cached)) {
+        (Ok(out), Ok(c)) => out.len() == c.len() && same_file_contents(output, &cached),
+        _ => false,
+    };
+    if !same_output {
+        fs::copy(&cached, output)
+            .map_err(|e| EmberError::Io(format!("cannot write {}: {e}", output.display())))?;
+    }
+    Ok(reused)
+}
+
+/// Cache directory for compiled executables. `EMBER_CACHE_DIR` overrides it;
+/// otherwise it is `%LOCALAPPDATA%\\emberc\\cache` on Windows and
+/// `$XDG_CACHE_HOME/emberc` or `~/.cache/emberc` elsewhere, with a temporary
+/// directory as the last fallback.
+fn cache_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("EMBER_CACHE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if cfg!(windows) {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(base).join("emberc").join("cache");
+        }
+    } else {
+        if let Some(base) = std::env::var_os("XDG_CACHE_HOME") {
+            return PathBuf::from(base).join("emberc");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".cache").join("emberc");
+        }
+    }
+    std::env::temp_dir().join("emberc-cache")
+}
+
+fn hash64(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hash = seed;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x00000100_000001b3);
+    }
+    hash
+}
+
+/// Fingerprint of the generated Rust, compiler version, and `rustc` binary.
+fn cache_key(rust: &str, rustc: &Path) -> String {
+    let mut data = Vec::new();
+    data.extend_from_slice(rust.as_bytes());
+    data.push(0);
+    data.extend_from_slice(env!("CARGO_PKG_VERSION").as_bytes());
+    data.push(0);
+    data.extend_from_slice(rustc.to_string_lossy().as_bytes());
+    if let Ok(m) = fs::metadata(rustc) {
+        data.extend_from_slice(&m.len().to_le_bytes());
+        if let Some(t) = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        {
+            data.extend_from_slice(&t.as_nanos().to_le_bytes());
+        }
+    }
+    format!(
+        "{:016x}{:016x}",
+        hash64(0xcbf2_9ce4_8422_2325, &data),
+        hash64(0x8422_2325_cbf2_9ce4, &data)
+    )
+}
+
+fn same_file_contents(a: &Path, b: &Path) -> bool {
+    match (fs::read(a), fs::read(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
 fn compile_rust(rust: &str, output: &Path) -> Result<(), EmberError> {
     let rustc = find_rustc()?;
+    compile_rust_with(&rustc, rust, output)
+}
 
+fn compile_rust_with(rustc: &Path, rust: &str, output: &Path) -> Result<(), EmberError> {
     let tmp = unique_temp_path("rs");
     fs::write(&tmp, rust.as_bytes())
         .map_err(|e| EmberError::Io(format!("cannot write temporary file {}: {e}", tmp.display())))?;
 
-    let result = run_rustc(&rustc, &tmp, output);
+    let result = run_rustc(rustc, &tmp, output);
     let _ = fs::remove_file(&tmp);
     result
 }
@@ -710,6 +829,9 @@ impl Rewriter {
         self.rewrite_generics(&mut f.generics);
         for p in &mut f.params {
             self.rewrite_type_expr(&mut p.ty);
+            if let Some(d) = &mut p.default {
+                self.rewrite_expr(d);
+            }
         }
         if let Some(r) = &mut f.ret {
             self.rewrite_type_expr(r);
@@ -748,6 +870,9 @@ impl Rewriter {
         for m in &mut t.methods {
             for p in &mut m.params {
                 self.rewrite_type_expr(&mut p.ty);
+                if let Some(d) = &mut p.default {
+                    self.rewrite_expr(d);
+                }
             }
             if let Some(r) = &mut m.ret {
                 self.rewrite_type_expr(r);
@@ -782,6 +907,9 @@ impl Rewriter {
         for s in &mut block.stmts {
             self.rewrite_stmt(s);
         }
+        if let Some(tail) = &mut block.tail {
+            self.rewrite_expr(tail);
+        }
         self.pop_scope();
     }
 
@@ -793,6 +921,15 @@ impl Rewriter {
                 }
                 self.rewrite_expr(value);
                 self.bind(name);
+            }
+            Stmt::LetTuple { names, ty, value, .. } => {
+                if let Some(t) = ty {
+                    self.rewrite_type_expr(t);
+                }
+                self.rewrite_expr(value);
+                for name in names {
+                    self.bind(name);
+                }
             }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
@@ -859,22 +996,38 @@ impl Rewriter {
                     self.rewrite_pattern(f);
                 }
             }
+            PatternKind::Tuple(fields) => {
+                for f in fields {
+                    self.rewrite_pattern(f);
+                }
+            }
         }
     }
 
     fn rewrite_expr(&mut self, expr: &mut Expr) {
         match &mut expr.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) => {}
-            ExprKind::Var(name) => {
+            ExprKind::Var { name, type_args } => {
                 *name = self.rewrite_value_name(name);
+                for t in type_args {
+                    self.rewrite_type_expr(t);
+                }
             }
-            ExprKind::Call { name, args, .. } => {
+            ExprKind::Call { name, args, type_args, .. } => {
                 *name = self.rewrite_value_name(name);
                 for a in args {
                     self.rewrite_expr(a);
                 }
+                for t in type_args {
+                    self.rewrite_type_expr(t);
+                }
             }
             ExprKind::Array(elems) => {
+                for e in elems {
+                    self.rewrite_expr(e);
+                }
+            }
+            ExprKind::Tuple(elems) => {
                 for e in elems {
                     self.rewrite_expr(e);
                 }
@@ -899,6 +1052,9 @@ impl Rewriter {
             ExprKind::Closure { params, ret, body } => {
                 for p in params.iter_mut() {
                     self.rewrite_type_expr(&mut p.ty);
+                    if let Some(d) = &mut p.default {
+                        self.rewrite_expr(d);
+                    }
                 }
                 if let Some(r) = ret {
                     self.rewrite_type_expr(r);
@@ -915,6 +1071,18 @@ impl Rewriter {
                 self.rewrite_expr(lhs);
                 self.rewrite_expr(rhs);
             }
+            ExprKind::Try { base } => self.rewrite_expr(base),
+            ExprKind::If(ie) => self.rewrite_if_expr(ie),
+        }
+    }
+
+    fn rewrite_if_expr(&mut self, ie: &mut IfExpr) {
+        self.rewrite_expr(&mut ie.cond);
+        self.rewrite_block(&mut ie.then_block);
+        match &mut ie.else_branch {
+            Some(ElseExprBranch::Block(b)) => self.rewrite_block(b),
+            Some(ElseExprBranch::If(inner)) => self.rewrite_if_expr(inner),
+            None => {}
         }
     }
 }

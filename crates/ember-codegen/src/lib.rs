@@ -29,10 +29,10 @@ pub fn generate(program: &TypedProgram) -> String {
     out.push_str("}\n\n");
 
     for s in &program.structs {
-        emit_struct(s, &mut out);
+        emit_struct(s, program.copy_types.contains(&s.name), &mut out);
     }
     for e in &program.enums {
-        emit_enum(e, &mut out);
+        emit_enum(e, program.copy_types.contains(&e.name), &mut out);
     }
 
     for f in &program.fns {
@@ -66,10 +66,10 @@ pub fn generate_test_harness(program: &TypedProgram) -> String {
     out.push_str("}\n\n");
 
     for s in &program.structs {
-        emit_struct(s, &mut out);
+        emit_struct(s, program.copy_types.contains(&s.name), &mut out);
     }
     for e in &program.enums {
-        emit_enum(e, &mut out);
+        emit_enum(e, program.copy_types.contains(&e.name), &mut out);
     }
     for f in &program.fns {
         emit_fn(f, &mut out);
@@ -105,6 +105,16 @@ fn rust_type(ty: &Type) -> String {
         Type::String => "String".to_string(),
         Type::Unit => "()".to_string(),
         Type::Array(elem) => format!("Vec<{}>", rust_type(elem)),
+        Type::Tuple(elems) => {
+            if elems.is_empty() {
+                "()".to_string()
+            } else if elems.len() == 1 {
+                format!("({},)", rust_type(&elems[0]))
+            } else {
+                let parts: Vec<String> = elems.iter().map(rust_type).collect();
+                format!("({})", parts.join(", "))
+            }
+        }
         Type::Struct(..) | Type::Enum(..) => ty.mangled_name(),
         Type::Fn { params, ret } => {
             let ps: Vec<String> = params.iter().map(rust_type).collect();
@@ -132,9 +142,13 @@ fn line(out: &mut String, indent: usize, text: &str) {
     out.push('\n');
 }
 
-fn emit_struct(s: &TypedStruct, out: &mut String) {
+fn emit_struct(s: &TypedStruct, copy: bool, out: &mut String) {
     let name = mangle(&s.name);
-    let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, PartialOrd)]");
+    if copy {
+        let _ = writeln!(out, "#[derive(Copy, Clone, Debug, PartialEq, PartialOrd)]");
+    } else {
+        let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, PartialOrd)]");
+    }
     let _ = writeln!(out, "struct {name} {{");
     for f in &s.fields {
         let _ = writeln!(out, "    {}: {},", f.name, rust_type(&f.ty));
@@ -143,9 +157,13 @@ fn emit_struct(s: &TypedStruct, out: &mut String) {
     out.push('\n');
 }
 
-fn emit_enum(e: &TypedEnum, out: &mut String) {
+fn emit_enum(e: &TypedEnum, copy: bool, out: &mut String) {
     let name = mangle(&e.name);
-    let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, PartialOrd)]");
+    if copy {
+        let _ = writeln!(out, "#[derive(Copy, Clone, Debug, PartialEq, PartialOrd)]");
+    } else {
+        let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, PartialOrd)]");
+    }
     let _ = writeln!(out, "enum {name} {{");
     for v in &e.variants {
         if v.fields.is_empty() {
@@ -196,6 +214,15 @@ fn emit_stmt(stmt: &TypedStmt, indent: usize, ctx: &HashSet<LocalId>, out: &mut 
                 &format!("{kw} {} = {};", local(*id, name), emit_expr(value, ctx)),
             );
         }
+        TypedStmt::LetTuple { ids, names, mutable, value, .. } => {
+            let kw = if *mutable { "let mut" } else { "let" };
+            let locals: Vec<String> = ids.iter().zip(names.iter()).map(|(id, name)| local(*id, name)).collect();
+            line(
+                out,
+                indent,
+                &format!("{kw} ({}) = {};", locals.join(", "), emit_expr(value, ctx)),
+            );
+        }
         TypedStmt::Return { value, .. } => match value {
             Some(v) => line(out, indent, &format!("return {};", emit_expr(v, ctx))),
             None => line(out, indent, "return;"),
@@ -235,7 +262,7 @@ fn emit_stmt(stmt: &TypedStmt, indent: usize, ctx: &HashSet<LocalId>, out: &mut 
             line(
                 out,
                 indent,
-                &format!("match ({}.clone()) {{", emit_expr(scrutinee, ctx)),
+                &format!("match {} {{", emit_expr(scrutinee, ctx)),
             );
             for arm in arms {
                 line(out, indent + 1, &format!("{} => {{", emit_pattern(&arm.pattern)));
@@ -306,6 +333,14 @@ fn emit_pattern(p: &TypedPattern) -> String {
                 format!("{path}({})", fs.join(", "))
             }
         }
+        TypedPatternKind::Tuple(fields) => {
+            let fs: Vec<String> = fields.iter().map(emit_pattern).collect();
+            if fields.len() == 1 {
+                format!("({},)", fs[0])
+            } else {
+                format!("({})", fs.join(", "))
+            }
+        }
     }
 }
 
@@ -351,13 +386,18 @@ fn emit_std_call(
         })
         .collect();
     let call = format!("__ember_runtime::{name}({})", rargs.join(", "));
-    match &expr.ty {
+    wrap_enum_result(call, &expr.ty)
+}
+
+/// Convert a Rust `Option`/`Result` call result into the generated Ember enum.
+fn wrap_enum_result(call: String, ty: &Type) -> String {
+    match ty {
         Type::Enum(en, _) if en == "Option" => {
-            let m = expr.ty.mangled_name();
+            let m = ty.mangled_name();
             format!("match {call} {{ Some(v) => {m}::Some(v), None => {m}::None }}")
         }
         Type::Enum(en, _) if en == "Result" => {
-            let m = expr.ty.mangled_name();
+            let m = ty.mangled_name();
             format!("match {call} {{ Ok(v) => {m}::Ok(v), Err(e) => {m}::Err(e) }}")
         }
         _ => call,
@@ -438,6 +478,14 @@ fn emit_expr(expr: &TypedExpr, ctx: &HashSet<LocalId>) -> String {
                 format!("vec![{}]", es.join(", "))
             }
         }
+        TypedExprKind::Tuple(elems) => {
+            let es: Vec<String> = elems.iter().map(|e| emit_expr(e, ctx)).collect();
+            if elems.len() == 1 {
+                format!("({},)", es[0])
+            } else {
+                format!("({})", es.join(", "))
+            }
+        }
         TypedExprKind::StructLit { name, fields } => {
             let n = mangle(name);
             if fields.is_empty() {
@@ -462,12 +510,48 @@ fn emit_expr(expr: &TypedExpr, ctx: &HashSet<LocalId>) -> String {
         TypedExprKind::Field { base, name } => {
             format!("({}.{}.clone())", emit_place(base, ctx), name)
         }
-        TypedExprKind::Index { base, index } => format!(
-            "({}[(({}) as usize)].clone())",
-            emit_place(base, ctx),
-            emit_expr(index, ctx)
-        ),
+        TypedExprKind::Index { base, index } => {
+            if base.ty == Type::String {
+                format!(
+                    "({{ let __s = &({}); let __i = ({}); let __chars: Vec<char> = __s.chars().collect(); if __i >= 0 && (__i as usize) < __chars.len() {{ __chars[__i as usize].to_string() }} else {{ String::new() }} }})",
+                    emit_place(base, ctx),
+                    emit_expr(index, ctx)
+                )
+            } else {
+                format!(
+                    "({}[(({}) as usize)].clone())",
+                    emit_place(base, ctx),
+                    emit_expr(index, ctx)
+                )
+            }
+        }
         TypedExprKind::Borrow(inner) => format!("({}).clone()", emit_expr(inner, ctx)),
+        TypedExprKind::If { cond, then_block, then_value, else_block, else_value } => {
+            format!(
+                "(if {} {} else {})",
+                emit_expr(cond, ctx),
+                emit_value_branch(then_block, then_value, ctx),
+                emit_value_branch(else_block, else_value, ctx),
+            )
+        }
+        TypedExprKind::Try { base, ret_ty } => {
+            let base_src = emit_expr(base, ctx);
+            let ret_m = mangle(&ret_ty.mangled_name());
+            if let Type::Enum(en, _) = &base.ty {
+                let base_m = mangle(&base.ty.mangled_name());
+                if en == "Option" {
+                    format!(
+                        "({{ match {base_src} {{ {base_m}::Some(v) => v, {base_m}::None => return {ret_m}::None }} }})"
+                    )
+                } else {
+                    format!(
+                        "({{ match {base_src} {{ {base_m}::Ok(v) => v, {base_m}::Err(e) => return {ret_m}::Err(e) }} }})"
+                    )
+                }
+            } else {
+                format!("(({base_src}))")
+            }
+        }
         TypedExprKind::Unary { op, operand } => {
             format!("({}({}))", op.symbol(), emit_expr(operand, ctx))
         }
@@ -493,6 +577,20 @@ fn emit_expr(expr: &TypedExpr, ctx: &HashSet<LocalId>) -> String {
             }
         }
     }
+}
+
+fn emit_value_branch(
+    block: &TypedBlock,
+    value: &TypedExpr,
+    ctx: &HashSet<LocalId>,
+) -> String {
+    let mut out = String::from("{\n");
+    for stmt in &block.stmts {
+        emit_stmt(stmt, 1, ctx, &mut out);
+    }
+    line(&mut out, 1, &emit_expr(value, ctx));
+    out.push('}');
+    out
 }
 
 fn emit_call(
@@ -554,9 +652,81 @@ fn emit_call(
             ),
             Builtin::Recv => format!("__ember_runtime::recv(&({}))", emit_expr(&args[0], ctx)),
             Builtin::Close => format!("__ember_runtime::close(&({}))", emit_expr(&args[0], ctx)),
+            Builtin::TrySend => format!(
+                "__ember_runtime::try_send(&({}), {})",
+                emit_expr(&args[0], ctx),
+                emit_expr(&args[1], ctx)
+            ),
+            Builtin::TryRecv => wrap_enum_result(
+                format!("__ember_runtime::try_recv(&({}))", emit_expr(&args[0], ctx)),
+                &expr.ty,
+            ),
+            Builtin::ChannelBounded => {
+                let elem = match &expr.ty {
+                    Type::Channel(e) => rust_type(e),
+                    _ => "i64".to_string(),
+                };
+                format!(
+                    "__ember_runtime::channel_bounded::<{elem}>({})",
+                    emit_expr(&args[0], ctx)
+                )
+            }
+            Builtin::SendTimeout => format!(
+                "__ember_runtime::send_timeout(&({}), {}, {})",
+                emit_expr(&args[0], ctx),
+                emit_expr(&args[1], ctx),
+                emit_expr(&args[2], ctx)
+            ),
+            Builtin::RecvTimeout => wrap_enum_result(
+                format!(
+                    "__ember_runtime::recv_timeout(&({}), {})",
+                    emit_expr(&args[0], ctx),
+                    emit_expr(&args[1], ctx)
+                ),
+                &expr.ty,
+            ),
+            Builtin::Cancel => format!("__ember_runtime::cancel(&({}))", emit_expr(&args[0], ctx)),
+            Builtin::IsCancelled => "__ember_runtime::is_cancelled()".to_string(),
+            Builtin::IsFinished => {
+                format!("__ember_runtime::is_finished(&({}))", emit_expr(&args[0], ctx))
+            }
+            Builtin::AwaitTimeout => wrap_enum_result(
+                format!(
+                    "__ember_runtime::join_timeout({}, {})",
+                    emit_expr(&args[0], ctx),
+                    emit_expr(&args[1], ctx)
+                ),
+                &expr.ty,
+            ),
+            Builtin::Detach => format!("__ember_runtime::detach({})", emit_expr(&args[0], ctx)),
+            Builtin::ScopeNew => "__ember_runtime::task_scope_new()".to_string(),
+            Builtin::ScopeAttach => format!(
+                "__ember_runtime::task_scope_attach({}, {})",
+                emit_expr(&args[0], ctx),
+                emit_expr(&args[1], ctx)
+            ),
+            Builtin::ScopeWait => {
+                format!("__ember_runtime::task_scope_wait({})", emit_expr(&args[0], ctx))
+            }
+            Builtin::ScopeCancel => {
+                format!("__ember_runtime::task_scope_cancel({})", emit_expr(&args[0], ctx))
+            }
             Builtin::Str => format!("__ember_runtime::to_str(&({}))", emit_expr(&args[0], ctx)),
             Builtin::ToInt => format!("(({}) as i64)", emit_expr(&args[0], ctx)),
             Builtin::ToFloat => format!("(({}) as f64)", emit_expr(&args[0], ctx)),
+            Builtin::ParseInt => wrap_enum_result(
+                format!("__ember_runtime::parse_int(&({}))", emit_expr(&args[0], ctx)),
+                &expr.ty,
+            ),
+            Builtin::ParseFloat => wrap_enum_result(
+                format!("__ember_runtime::parse_float(&({}))", emit_expr(&args[0], ctx)),
+                &expr.ty,
+            ),
+            Builtin::FormatFloat => format!(
+                "__ember_runtime::format_float({}, {})",
+                emit_expr(&args[0], ctx),
+                emit_expr(&args[1], ctx)
+            ),
             Builtin::Clone => format!("({}).clone()", emit_expr(&args[0], ctx)),
             Builtin::Std(id) => emit_std_call(std_builtin_name(*id), &args, expr, ctx),
             Builtin::Assert => {
@@ -729,7 +899,7 @@ fn main() {
         assert!(rust.contains("struct Point {\n    x: i64,\n    y: i64,\n}"));
         assert!(rust.contains("enum Shape {\n    Dot,\n    Circle(i64),\n}"));
         assert!(rust.contains("return (Point { x: 1i64, y: 2i64 });") || rust.contains("(Point { x: 1i64, y: 2i64 })"));
-        assert!(rust.contains("match (v_s_0.clone()) {"));
+        assert!(rust.contains("match v_s_0 {"));
         assert!(rust.contains("Shape::Dot => {"));
         assert!(rust.contains("Shape::Circle(v_r_"));
         assert!(rust.contains("v_p_0.x = 3i64;"));

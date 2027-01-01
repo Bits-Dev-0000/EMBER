@@ -306,6 +306,411 @@ fn main() {
 }
 
 #[test]
+fn runs_phase3_concurrency_features() {
+    let dir = temp_dir("concurrency-phase3");
+    let main = write_source(
+        &dir,
+        "main.emb",
+        r#"
+import std::sync
+import std::task as task
+import std::time
+
+fn main() {
+    let ch: Channel<Int> = channel_bounded(2)
+    print(try_send(ch, 1))
+    print(try_send(ch, 2))
+    print(try_send(ch, 3))
+    print(send_timeout(ch, 4, 10))
+    print(recv(ch))
+    print(send_timeout(ch, 4, 10))
+    let got = recv_timeout(ch, 10)
+    match got {
+        Some(v) => { print(v) }
+        None => { print(-1) }
+    }
+    let empty = recv_timeout(ch, 5)
+    match empty {
+        Some(v) => { print(v) }
+        None => { print(-1) }
+    }
+
+    let worker = spawn(|| -> Int {
+        while !is_cancelled() {
+            time::sleep_ms(1)
+        }
+        return 7
+    })
+    time::sleep_ms(20)
+    cancel(worker)
+    print(await(worker))
+
+    let slow = spawn(|| -> Int {
+        time::sleep_ms(80)
+        return 5
+    })
+    let timed = await_timeout(slow, 5)
+    match timed {
+        Some(v) => { print(v) }
+        None => { print(-1) }
+    }
+    let fast = spawn(|| -> Int { return 9 })
+    let done = await_timeout(fast, 500)
+    match done {
+        Some(v) => { print(v) }
+        None => { print(-1) }
+    }
+
+    let out = channel()
+    let bg = spawn(|| -> Int {
+        send(out, 11)
+        return 0
+    })
+    detach(bg)
+    print(recv(out))
+
+    let group = scope_new()
+    let counter = sync::atomic_new(0)
+    var i = 0
+    while i < 4 {
+        let t = spawn(|| -> Int {
+            sync::atomic_add(counter, 1)
+            return 0
+        })
+        scope_attach(group, t)
+        i = i + 1
+    }
+    scope_wait(group)
+    print(sync::atomic_load(counter))
+
+    let g2 = task::group_new()
+    let t2 = spawn(|| -> Int { return 3 })
+    task::group_attach(g2, t2)
+    task::group_wait(g2)
+
+    let pool = task::pool_new(2)
+    let jobs = sync::atomic_new(0)
+    var j = 0
+    while j < 20 {
+        let job = || {
+            sync::atomic_add(jobs, 1)
+        }
+        let ok = task::pool_submit(pool, job)
+        j = j + 1
+    }
+    task::pool_wait(pool)
+    print(sync::atomic_load(jobs))
+    task::pool_shutdown(pool)
+
+    let rw = sync::rwlock_new(10)
+    sync::rwlock_set(rw, 20)
+    print(sync::rwlock_add(rw, 5))
+    let sem = sync::semaphore_new(1)
+    print(sync::semaphore_try_acquire(sem))
+    print(sync::semaphore_try_acquire(sem))
+    sync::semaphore_release(sem)
+    print(sync::semaphore_available(sem))
+    let b = sync::barrier_new(2)
+    let bt = spawn(|| -> Int {
+        sync::barrier_wait(b)
+        return 1
+    })
+    sync::barrier_wait(b)
+    print(await(bt))
+}
+"#,
+    );
+    let output = emberc().arg("run").arg(&main).output().expect("run emberc");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "emberc run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "true\ntrue\nfalse\nfalse\n1\ntrue\n2\n4\n7\n-1\n9\n11\n4\n20\n25\ntrue\nfalse\n1\n1\n"
+    );
+}
+
+#[test]
+fn runs_concurrency_stress_program() {
+    let dir = temp_dir("concurrency-stress");
+    let main = write_source(
+        &dir,
+        "main.emb",
+        r#"
+import std::sync
+import std::task as task
+
+fn main() {
+    let ch: Channel<Int> = channel_bounded(8)
+    let count = sync::atomic_new(0)
+    let group = scope_new()
+    var p = 0
+    while p < 4 {
+        let t = spawn(|| -> Int {
+            var i = 0
+            while i < 50 {
+                send(ch, 1)
+                i = i + 1
+            }
+            return 0
+        })
+        scope_attach(group, t)
+        p = p + 1
+    }
+    var sum = 0
+    var r = 0
+    while r < 200 {
+        sum = sum + recv(ch)
+        r = r + 1
+    }
+    scope_wait(group)
+    print(sum)
+
+    let pool = task::pool_new(4)
+    var j = 0
+    while j < 100 {
+        let job = || {
+            sync::atomic_add(count, 1)
+        }
+        let ok = task::pool_submit(pool, job)
+        j = j + 1
+    }
+    task::pool_wait(pool)
+    task::pool_shutdown(pool)
+    print(sync::atomic_load(count))
+}
+"#,
+    );
+    let output = emberc().arg("run").arg(&main).output().expect("run emberc");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "emberc run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "200\n100\n");
+}
+
+#[test]
+fn rejects_task_capture_and_task_clone() {
+    let dir = temp_dir("task-errors");
+    let capture = write_source(
+        &dir,
+        "capture.emb",
+        r#"
+fn main() {
+    let t = spawn(|| -> Int { return 1 })
+    let f = || -> Int {
+        return await(t)
+    }
+    print(f())
+}
+"#,
+    );
+    let clone = write_source(
+        &dir,
+        "clone.emb",
+        r#"
+fn main() {
+    let t = spawn(|| -> Int { return 1 })
+    let u = clone(t)
+    print(await(u))
+}
+"#,
+    );
+    let capture_out = emberc().arg("check").arg(&capture).output().expect("run emberc check");
+    let clone_out = emberc().arg("check").arg(&clone).output().expect("run emberc check");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(capture_out.status.code(), Some(1));
+    let capture_err = String::from_utf8_lossy(&capture_out.stderr);
+    assert!(
+        capture_err.contains("a `Task` value cannot be captured by a closure"),
+        "stderr: {capture_err}"
+    );
+
+    assert_eq!(clone_out.status.code(), Some(1));
+    let clone_err = String::from_utf8_lossy(&clone_out.stderr);
+    assert!(clone_err.contains("cannot clone a `Task` value"), "stderr: {clone_err}");
+}
+
+#[test]
+fn runs_new_literals_indexing_formatting_and_hashmap() {
+    let dir = temp_dir("new-features");
+    let main = write_source(
+        &dir,
+        "main.emb",
+        r#"
+import std::collections
+
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fn main() {
+    print(0xFF)
+    print(1_000)
+    print(1.5e2)
+    print(7.5 % 2.0)
+    print('a')
+    let s = "héllo"
+    print(s[1])
+    print(s[99])
+    print(len(s))
+
+    let x = 3
+    let y = 4
+    let p = Point { x, y }
+    print(p.x + p.y)
+
+    match parse_int("42") {
+        Some(n) => { print(n) }
+        None => { print(-1) }
+    }
+    match parse_int("nope") {
+        Some(n) => { print(n) }
+        None => { print(-1) }
+    }
+    match parse_float("2.5") {
+        Some(v) => { print(format_float(v, 2)) }
+        None => { print("bad") }
+    }
+    print(str(12) + "!")
+
+    let m = collections::hashmap_new()
+    collections::hashmap_set(m, "b", "2")
+    collections::hashmap_set(m, "a", "1")
+    print(collections::hashmap_len(m))
+    print(collections::hashmap_contains(m, "a"))
+    match collections::hashmap_get(m, "b") {
+        Some(v) => { print(v) }
+        None => { print("none") }
+    }
+    let keys = collections::hashmap_keys(m)
+    print(keys[0] + keys[1])
+    match collections::hashmap_remove(m, "a") {
+        Some(v) => { print(v) }
+        None => { print("none") }
+    }
+    print(collections::hashmap_len(m))
+    collections::hashmap_clear(m)
+    print(collections::hashmap_len(m))
+}
+"#,
+    );
+    let output = emberc().arg("run").arg(&main).output().expect("run emberc");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "emberc run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "255\n1000\n150\n1.5\na\né\n\n5\n7\n42\n-1\n2.50\n12!\n2\ntrue\n2\nab\n1\n1\n0\n"
+    );
+}
+
+#[test]
+fn runs_collections_array_helpers() {
+    let dir = temp_dir("array-helpers");
+    let main = write_source(
+        &dir,
+        "main.emb",
+        r#"
+import std::collections
+
+fn main() {
+    let nums = [3, 1, 2]
+    let sorted = collections::vec_sort(nums)
+    print(sorted[0])
+    print(sorted[1])
+    print(sorted[2])
+    print(collections::vec_contains(clone(sorted), 2))
+
+    let inserted = collections::vec_insert(clone(sorted), 1, 9)
+    print(inserted[0])
+    print(inserted[1])
+    print(inserted[2])
+    let removed = collections::vec_remove(inserted, 1)
+    print(len(removed))
+
+    let sliced = collections::vec_slice(clone(removed), 1, 3)
+    print(sliced[0])
+    print(sliced[1])
+    match collections::vec_pop(sliced) {
+        Some(v) => { print(v) }
+        None => { print(-1) }
+    }
+
+    let doubled = collections::vec_map(clone(removed), |n: Int| -> Int { return n * 2 })
+    print(doubled[2])
+    let evens = collections::vec_filter(clone(removed), |n: Int| -> Bool { return n % 2 == 0 })
+    print(len(evens))
+    print(evens[0])
+
+    let words = collections::vec_sort(["b", "a", "c"])
+    print(words[0] + words[1] + words[2])
+    let reversed = collections::vec_reverse(removed)
+    print(reversed[0])
+}
+"#,
+    );
+    let output = emberc().arg("run").arg(&main).output().expect("run emberc");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        output.status.success(),
+        "emberc run failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1\n2\n3\ntrue\n1\n9\n2\n3\n2\n3\n3\n6\n1\n2\nabc\n3\n"
+    );
+}
+
+#[test]
+fn rejects_non_exhaustive_match() {
+    let dir = temp_dir("match-error");
+    let main = write_source(
+        &dir,
+        "main.emb",
+        r#"
+enum Color {
+    Red,
+    Blue,
+}
+
+fn name(c: Color) -> String {
+    match c {
+        Red => { return "red" }
+    }
+    return "none"
+}
+
+fn main() {
+    print(name(Red))
+}
+"#,
+    );
+    let output = emberc().arg("check").arg(&main).output().expect("run emberc check");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("non-exhaustive `match`"), "stderr: {stderr}");
+    assert!(stderr.contains("`Color::Blue`"), "stderr: {stderr}");
+}
+
+#[test]
 fn runs_multi_file_imports() {
     let dir = temp_dir("imports");
     write_source(

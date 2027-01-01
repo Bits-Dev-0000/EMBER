@@ -14,7 +14,14 @@ use ember_ast::*;
 use std::collections::HashSet;
 
 /// Check `program` for use-after-move errors.
+static COPY_TYPES: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
 pub fn check(program: &TypedProgram) -> Result<(), Vec<Diagnostic>> {
+    if let Ok(mut guard) = COPY_TYPES.lock() {
+        guard.clear();
+        guard.extend(program.copy_types.clone());
+    }
     let mut diags = Vec::new();
     for f in &program.fns {
         let mut state = State::default();
@@ -43,6 +50,16 @@ enum Mode {
     Borrow,
 }
 
+fn is_copy_type(ty: &Type) -> bool {
+    match ty {
+        Type::Struct(name, _) | Type::Enum(name, _) => COPY_TYPES
+            .lock()
+            .map(|g| g.contains(name))
+            .unwrap_or(false),
+        _ => ty.is_copy(),
+    }
+}
+
 fn moved_use(diags: &mut Vec<Diagnostic>, name: &str, span: Span) {
     diags.push(
         Diagnostic::new(
@@ -65,6 +82,12 @@ fn check_stmt(stmt: &TypedStmt, state: &mut State, diags: &mut Vec<Diagnostic>) 
         TypedStmt::Let { id, value, .. } => {
             check_expr(value, state, Mode::Move, diags);
             state.moved.remove(id);
+        }
+        TypedStmt::LetTuple { ids, value, .. } => {
+            check_expr(value, state, Mode::Move, diags);
+            for id in ids {
+                state.moved.remove(id);
+            }
         }
         TypedStmt::Return { value, .. } => {
             if let Some(value) = value {
@@ -90,7 +113,7 @@ fn check_stmt(stmt: &TypedStmt, state: &mut State, diags: &mut Vec<Diagnostic>) 
         }
         TypedStmt::Match { scrutinee, arms, .. } => {
             let dead = state.terminated;
-            check_expr(scrutinee, state, Mode::Borrow, diags);
+            check_expr(scrutinee, state, Mode::Move, diags);
             let incoming = state.clone();
             let mut merged: Option<State> = None;
             for arm in arms {
@@ -136,6 +159,11 @@ fn bind_pattern(pattern: &TypedPattern, state: &mut State) {
             state.moved.remove(id);
         }
         TypedPatternKind::Variant { fields, .. } => {
+            for field in fields {
+                bind_pattern(field, state);
+            }
+        }
+        TypedPatternKind::Tuple(fields) => {
             for field in fields {
                 bind_pattern(field, state);
             }
@@ -321,7 +349,7 @@ fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<D
         TypedExprKind::Local { id, name } => {
             if state.moved.contains(id) {
                 moved_use(diags, name, expr.span);
-            } else if mode == Mode::Move && !expr.ty.is_copy() {
+            } else if mode == Mode::Move && !is_copy_type(&expr.ty) {
                 state.moved.insert(*id);
             }
         }
@@ -339,8 +367,20 @@ fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<D
             | Callee::Builtin(Builtin::Str)
             | Callee::Builtin(Builtin::ToInt)
             | Callee::Builtin(Builtin::ToFloat)
+            | Callee::Builtin(Builtin::ParseInt)
+            | Callee::Builtin(Builtin::ParseFloat)
+            | Callee::Builtin(Builtin::FormatFloat)
             | Callee::Builtin(Builtin::Assert)
             | Callee::Builtin(Builtin::Clone)
+            | Callee::Builtin(Builtin::Cancel)
+            | Callee::Builtin(Builtin::IsCancelled)
+            | Callee::Builtin(Builtin::IsFinished)
+            | Callee::Builtin(Builtin::ChannelBounded)
+            | Callee::Builtin(Builtin::TryRecv)
+            | Callee::Builtin(Builtin::RecvTimeout)
+            | Callee::Builtin(Builtin::ScopeNew)
+            | Callee::Builtin(Builtin::ScopeWait)
+            | Callee::Builtin(Builtin::ScopeCancel)
             | Callee::Builtin(Builtin::Std(_)) => {
                 for arg in args {
                     check_expr(arg, state, Mode::Borrow, diags);
@@ -358,13 +398,17 @@ fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<D
             // `spawn` moves the closure handle and every argument.
             Callee::Builtin(Builtin::Spawn)
             | Callee::Builtin(Builtin::Await)
+            | Callee::Builtin(Builtin::AwaitTimeout)
+            | Callee::Builtin(Builtin::Detach)
             | Callee::Builtin(Builtin::Channel) => {
                 for arg in args {
                     check_expr(arg, state, Mode::Move, diags);
                 }
             }
             // `send` and `recv` borrow the channel; `send` moves the value.
-            Callee::Builtin(Builtin::Send) => {
+            Callee::Builtin(Builtin::Send)
+            | Callee::Builtin(Builtin::TrySend)
+            | Callee::Builtin(Builtin::SendTimeout) => {
                 if let Some((first, rest)) = args.split_first() {
                     check_expr(first, state, Mode::Borrow, diags);
                     for arg in rest {
@@ -375,6 +419,15 @@ fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<D
             Callee::Builtin(Builtin::Recv) => {
                 for arg in args {
                     check_expr(arg, state, Mode::Borrow, diags);
+                }
+            }
+            // `scope_attach` borrows the scope handle and moves the task.
+            Callee::Builtin(Builtin::ScopeAttach) => {
+                if let Some((first, rest)) = args.split_first() {
+                    check_expr(first, state, Mode::Borrow, diags);
+                    for arg in rest {
+                        check_expr(arg, state, Mode::Move, diags);
+                    }
                 }
             }
             // Passing a value to a function consumes it.
@@ -399,6 +452,11 @@ fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<D
                 check_expr(item, state, Mode::Move, diags);
             }
         }
+        TypedExprKind::Tuple(items) => {
+            for item in items {
+                check_expr(item, state, Mode::Move, diags);
+            }
+        }
         TypedExprKind::StructLit { fields, .. } => {
             for field in fields {
                 check_expr(&field.value, state, Mode::Move, diags);
@@ -413,20 +471,43 @@ fn check_expr(expr: &TypedExpr, state: &mut State, mode: Mode, diags: &mut Vec<D
         // out of it moves the whole root binding.
         TypedExprKind::Field { base, .. } => {
             check_expr(base, state, Mode::Borrow, diags);
-            if mode == Mode::Move && !expr.ty.is_copy() {
+            if mode == Mode::Move && !is_copy_type(&expr.ty) {
                 move_place_root(base, state);
             }
         }
         TypedExprKind::Index { base, index } => {
             check_expr(base, state, Mode::Borrow, diags);
             check_expr(index, state, Mode::Borrow, diags);
-            if mode == Mode::Move && !expr.ty.is_copy() {
+            if mode == Mode::Move && !is_copy_type(&expr.ty) {
                 move_place_root(base, state);
             }
         }
         // A `Borrow` node clones the value; its inner expression is observed.
         TypedExprKind::Borrow(inner) => {
             check_expr(inner, state, Mode::Borrow, diags);
+        }
+
+        // Expression `if`: both branches start from the same state; the
+        // result state is their merge.
+        TypedExprKind::If { cond, then_block, then_value, else_block, else_value } => {
+            check_expr(cond, state, Mode::Borrow, diags);
+            let dead = state.terminated;
+            let incoming = state.clone();
+            let mut then_state = State { moved: incoming.moved.clone(), terminated: false };
+            check_block(then_block, &mut then_state, diags);
+            check_expr(then_value, &mut then_state, mode, diags);
+            let mut else_state = State { moved: incoming.moved, terminated: false };
+            check_block(else_block, &mut else_state, diags);
+            check_expr(else_value, &mut else_state, mode, diags);
+            *state = merge(then_state, else_state);
+            if dead {
+                state.terminated = true;
+            }
+        }
+
+        // `base?` consumes the `Result`/`Option` and yields a fresh value.
+        TypedExprKind::Try { base, .. } => {
+            check_expr(base, state, Mode::Move, diags);
         }
 
         TypedExprKind::Unary { operand, .. } => {
@@ -845,7 +926,7 @@ fn main() {
 enum Opt { Some(String), None }
 fn main() {
     let o = Some("hi")
-    match o {
+    match clone(o) {
         Some(v) => {
             print(v)
         }

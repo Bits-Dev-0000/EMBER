@@ -8,6 +8,8 @@ pub enum TokenKind {
     Int(i64),
     Float(f64),
     Str(String),
+    // A character literal such as `'a'`. Ember values it as a one-character
+    // `String`; there is no separate `Char` type.
     // Keywords
     Fn,
     Let,
@@ -28,6 +30,10 @@ pub enum TokenKind {
     Impl,
     Trait,
     Import,
+    Pub,
+    Mod,
+    Use,
+    Export,
     // Punctuation and operators
     LParen,
     RParen,
@@ -40,6 +46,7 @@ pub enum TokenKind {
     DotDot,
     Colon,
     ColonColon,
+    Question,
     Arrow,
     FatArrow,
     Pipe,
@@ -96,6 +103,10 @@ impl TokenKind {
             TokenKind::Impl => "impl",
             TokenKind::Trait => "trait",
             TokenKind::Import => "import",
+            TokenKind::Pub => "pub",
+            TokenKind::Mod => "mod",
+            TokenKind::Use => "use",
+            TokenKind::Export => "export",
             TokenKind::LParen => "(",
             TokenKind::RParen => ")",
             TokenKind::LBrace => "{",
@@ -107,6 +118,7 @@ impl TokenKind {
             TokenKind::DotDot => "..",
             TokenKind::Colon => ":",
             TokenKind::ColonColon => "::",
+            TokenKind::Question => "?",
             TokenKind::Arrow => "->",
             TokenKind::FatArrow => "=>",
             TokenKind::Pipe => "|",
@@ -162,6 +174,10 @@ fn keyword(word: &str) -> Option<TokenKind> {
         "impl" => TokenKind::Impl,
         "trait" => TokenKind::Trait,
         "import" => TokenKind::Import,
+        "pub" => TokenKind::Pub,
+        "mod" => TokenKind::Mod,
+        "use" => TokenKind::Use,
+        "export" => TokenKind::Export,
         _ => return None,
     })
 }
@@ -288,18 +304,60 @@ impl Lexer {
     }
 
     fn lex_number(&mut self, start: usize, line: u32, col: u32) -> Result<Token, Diagnostic> {
-        while matches!(self.peek(), Some('0'..='9')) {
+        // Hexadecimal integers: `0xFF`, `0xDEAD_BEEF`.
+        if self.peek() == Some('0') && matches!(self.peek_at(1), Some('x' | 'X')) {
+            self.advance();
+            self.advance();
+            let digits_start = self.pos;
+            while matches!(self.peek(), Some(c) if c.is_ascii_hexdigit() || c == '_') {
+                self.advance();
+            }
+            let raw: String = self.chars[digits_start..self.pos].iter().collect();
+            let span = self.span(start, line, col);
+            if raw.is_empty() || raw.chars().all(|c| c == '_') {
+                return Err(err("invalid hex literal: expected hex digits after `0x`", span));
+            }
+            if matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+                let bad = self.peek().unwrap();
+                return Err(err(
+                    format!("invalid number literal: unexpected `{bad}` after hex digits"),
+                    span,
+                ));
+            }
+            let clean: String = raw.chars().filter(|c| *c != '_').collect();
+            let value = i64::from_str_radix(&clean, 16)
+                .map_err(|_| err(format!("hex literal `0x{raw}` is out of range for `Int` (64-bit signed)"), span))?;
+            return Ok(Token { kind: TokenKind::Int(value), span });
+        }
+
+        while matches!(self.peek(), Some('0'..='9' | '_')) {
             self.advance();
         }
         let mut is_float = false;
         if self.peek() == Some('.') && matches!(self.peek_at(1), Some('0'..='9')) {
             is_float = true;
             self.advance();
-            while matches!(self.peek(), Some('0'..='9')) {
+            while matches!(self.peek(), Some('0'..='9' | '_')) {
                 self.advance();
             }
         }
-        let text: String = self.chars[start..self.pos].iter().collect();
+        if matches!(self.peek(), Some('e' | 'E')) {
+            is_float = true;
+            self.advance();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.advance();
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some('0'..='9' | '_')) {
+                self.advance();
+            }
+            let exp: String = self.chars[exp_start..self.pos].iter().collect();
+            if exp.is_empty() || exp.chars().all(|c| c == '_') {
+                let span = self.span(start, line, col);
+                return Err(err("invalid float literal: expected exponent digits after `e`", span));
+            }
+        }
+        let raw: String = self.chars[start..self.pos].iter().collect();
         let span = self.span(start, line, col);
         if matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
             let bad = self.peek().unwrap();
@@ -308,20 +366,71 @@ impl Lexer {
                 span,
             ));
         }
+        let text: String = raw.chars().filter(|c| *c != '_').collect();
         if is_float {
             let value = text
                 .parse::<f64>()
-                .map_err(|_| err(format!("invalid float literal `{text}`"), span))?;
+                .map_err(|_| err(format!("invalid float literal `{raw}`"), span))?;
             Ok(Token { kind: TokenKind::Float(value), span })
         } else {
             let value = text.parse::<i64>().map_err(|_| {
                 err(
-                    format!("integer literal `{text}` is out of range for `Int` (64-bit signed)"),
+                    format!("integer literal `{raw}` is out of range for `Int` (64-bit signed)"),
                     span,
                 )
             })?;
             Ok(Token { kind: TokenKind::Int(value), span })
         }
+    }
+
+    fn lex_char(&mut self, start: usize, line: u32, col: u32) -> Result<Token, Diagnostic> {
+        self.advance(); // opening quote
+        let value = match self.peek() {
+            None => return Err(err("unterminated character literal", self.span(start, line, col))),
+            Some('\n') => {
+                return Err(err(
+                    "unterminated character literal (newline in literal)",
+                    self.span(start, line, col),
+                ))
+            }
+            Some('\\') => {
+                let esc_start = self.pos;
+                self.advance();
+                let Some(esc) = self.advance() else {
+                    return Err(err("unterminated character literal", self.span(start, line, col)));
+                };
+                match esc {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    '\\' => '\\',
+                    '\'' => '\'',
+                    '"' => '"',
+                    '0' => '\0',
+                    other => {
+                        return Err(err(
+                            format!("invalid escape sequence `\\{other}` in character literal"),
+                            self.span(esc_start, self.line, self.col),
+                        ))
+                    }
+                }
+            }
+            Some(c) => {
+                self.advance();
+                c
+            }
+        };
+        if self.peek() != Some('\'') {
+            return Err(err(
+                "character literal must contain exactly one character",
+                self.span(start, line, col),
+            ));
+        }
+        self.advance(); // closing quote
+        Ok(Token {
+            kind: TokenKind::Str(value.to_string()),
+            span: self.span(start, line, col),
+        })
     }
 
     fn lex_ident(&mut self, start: usize, line: u32, col: u32) -> Token {
@@ -351,6 +460,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         };
         let token = match c {
             '"' => lx.lex_string(start, line, col)?,
+            '\'' => lx.lex_char(start, line, col)?,
             '0'..='9' => lx.lex_number(start, line, col)?,
             c if is_ident_start(c) => lx.lex_ident(start, line, col),
             _ => {
@@ -380,6 +490,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                         }
                     }
                     ';' => TokenKind::Semicolon,
+                    '?' => TokenKind::Question,
                     '+' => TokenKind::Plus,
                     '*' => TokenKind::Star,
                     '/' => TokenKind::Slash,
@@ -504,6 +615,26 @@ mod tests {
                 TokenKind::Eof,
             ]
         );
+    }
+
+    #[test]
+    fn lexes_hex_underscores_exponents_and_chars() {
+        assert_eq!(
+            kinds("0xFF 1_000 1.5e2 1e3 2.5E-1 'a' '\\n'"),
+            vec![
+                TokenKind::Int(255),
+                TokenKind::Int(1000),
+                TokenKind::Float(150.0),
+                TokenKind::Float(1000.0),
+                TokenKind::Float(0.25),
+                TokenKind::Str("a".into()),
+                TokenKind::Str("\n".into()),
+                TokenKind::Eof,
+            ]
+        );
+        assert!(lex("0x").unwrap_err().message.contains("invalid hex literal"));
+        assert!(lex("'ab'").unwrap_err().message.contains("exactly one character"));
+        assert!(lex("1e").unwrap_err().message.contains("exponent digits"));
     }
 
     #[test]

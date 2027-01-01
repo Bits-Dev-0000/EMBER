@@ -97,8 +97,39 @@ impl<'a> Parser<'a> {
             impls: Vec::new(),
             imports: Vec::new(),
         };
-        while !self.at(&TokenKind::Eof) {
+        self.parse_items_into(&mut program)?;
+        Ok(program)
+    }
+
+    fn parse_items_into(&mut self, program: &mut Program) -> Result<(), Diagnostic> {
+        while !self.at(&TokenKind::Eof) && !self.at(&TokenKind::RBrace) {
             if self.eat(&TokenKind::Semicolon) {
+                continue;
+            }
+            // Visibility modifiers are accepted but do not change semantics.
+            let _ = self.eat(&TokenKind::Pub);
+            if self.at(&TokenKind::Mod) {
+                self.bump();
+                let (name, _) = self.expect_ident("a module name")?;
+                let _ = name;
+                if self.eat(&TokenKind::LBrace) {
+                    self.parse_items_into(program)?;
+                    self.expect(&TokenKind::RBrace, "`}` after module body")?;
+                } else {
+                    self.finish_stmt()?;
+                }
+                continue;
+            }
+            if self.at(&TokenKind::Use) || self.at(&TokenKind::Export) {
+                // Re-exports and use declarations are accepted as no-ops for now.
+                // Skip to the next statement terminator.
+                while !self.at(&TokenKind::Semicolon)
+                    && !self.at(&TokenKind::Eof)
+                    && !self.at(&TokenKind::RBrace)
+                {
+                    self.bump();
+                }
+                let _ = self.eat(&TokenKind::Semicolon);
                 continue;
             }
             if self.at(&TokenKind::Fn) {
@@ -120,7 +151,7 @@ impl<'a> Parser<'a> {
                 )));
             }
         }
-        Ok(program)
+        Ok(())
     }
 
     fn parse_import(&mut self) -> Result<ImportDecl, Diagnostic> {
@@ -191,8 +222,21 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::Colon, "`:` after parameter name")?;
                 self.parse_type()?
             };
-            let span = pname_span.join(ty.span);
-            params.push(Param { name: pname, name_span: pname_span, ty, span });
+            let default = if self.eat(&TokenKind::Eq) {
+                if pname == "self" {
+                    return Err(Diagnostic::new(
+                        "parse",
+                        "`self` cannot have a default value",
+                        Some(pname_span),
+                    ));
+                }
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            let end = default.as_ref().map(|d| d.span).unwrap_or(ty.span);
+            let span = pname_span.join(end);
+            params.push(Param { name: pname, name_span: pname_span, ty, default, span });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -222,7 +266,15 @@ impl<'a> Parser<'a> {
         let (first, first_span) = self.expect_ident("a name")?;
         let mut name = first;
         let mut span = first_span;
-        while self.eat(&TokenKind::ColonColon) {
+        while self.at(&TokenKind::ColonColon) {
+            // Leave `::<` for an explicit generic argument list.
+            if matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Lt)
+            ) {
+                break;
+            }
+            self.bump();
             let (part, part_span) = self.expect_ident("a name after `::`")?;
             name.push_str("::");
             name.push_str(&part);
@@ -344,6 +396,7 @@ impl<'a> Parser<'a> {
 
     fn parse_impl(&mut self) -> Result<ImplDecl, Diagnostic> {
         let kw = self.bump();
+        let generics = self.parse_generics()?;
         let (first0, first_span0) = self.expect_ident("a trait or type name")?;
         let (first, first_span) = self.finish_qualified(first0, first_span0)?;
         let (trait_name, trait_span, type_name, type_span) =
@@ -355,18 +408,20 @@ impl<'a> Parser<'a> {
             } else {
                 (None, None, first, first_span)
             };
-        // Skip optional generic arguments on the target type (generic impls are not supported).
-        if self.eat(&TokenKind::Lt) {
-            let mut depth = 1usize;
-            while depth > 0 && !self.at(&TokenKind::Eof) {
-                if self.eat(&TokenKind::Lt) {
-                    depth += 1;
-                } else if self.eat(&TokenKind::Gt) {
-                    depth -= 1;
-                } else {
-                    self.bump();
+        // Optional generic arguments on the target type.
+        let mut type_args = Vec::new();
+        if self.at(&TokenKind::Lt) {
+            self.bump(); // `<`
+            if !self.at(&TokenKind::Gt) {
+                type_args.push(self.parse_type()?);
+                while self.eat(&TokenKind::Comma) {
+                    if self.at(&TokenKind::Gt) {
+                        break;
+                    }
+                    type_args.push(self.parse_type()?);
                 }
             }
+            self.expect(&TokenKind::Gt, "`>` after type arguments")?;
         }
         self.expect(&TokenKind::LBrace, "`{` after impl header")?;
         let mut methods = Vec::new();
@@ -386,8 +441,10 @@ impl<'a> Parser<'a> {
         Ok(ImplDecl {
             trait_name,
             trait_span,
+            generics,
             type_name,
             type_span,
+            type_args,
             methods,
             span: kw.span.join(close.span),
         })
@@ -406,6 +463,26 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, Diagnostic> {
+        if self.at(&TokenKind::LParen) {
+            let open = self.bump();
+            let mut args = Vec::new();
+            if !self.at(&TokenKind::RParen) {
+                args.push(self.parse_type()?);
+                while self.eat(&TokenKind::Comma) {
+                    if self.at(&TokenKind::RParen) {
+                        break;
+                    }
+                    args.push(self.parse_type()?);
+                }
+            }
+            let close = self.expect(&TokenKind::RParen, "`)` after tuple type")?;
+            return Ok(TypeExpr {
+                name: "Tuple".to_string(),
+                args,
+                ret: None,
+                span: open.span.join(close.span),
+            });
+        }
         if self.at(&TokenKind::LBracket) {
             let open = self.bump();
             let elem = self.parse_type()?;
@@ -473,12 +550,61 @@ impl<'a> Parser<'a> {
             stmts.push(self.parse_stmt()?);
         }
         let close = self.bump(); // `}`
-        Ok(Block { stmts, span: open.span.join(close.span) })
+        Ok(Block { stmts, tail: None, span: open.span.join(close.span) })
+    }
+
+    /// A block used as an `if` expression branch. Its final expression
+    /// statement becomes the branch value.
+    fn parse_value_block(&mut self) -> Result<Block, Diagnostic> {
+        let open = self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut stmts = Vec::new();
+        while !self.at(&TokenKind::RBrace) {
+            if self.at(&TokenKind::Eof) {
+                return Err(self.error("unterminated block: expected `}`"));
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        let close = self.bump(); // `}`
+        let tail = if matches!(stmts.last(), Some(Stmt::Expr(_))) {
+            match stmts.pop() {
+                Some(Stmt::Expr(e)) => Some(Box::new(e)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(Block { stmts, tail, span: open.span.join(close.span) })
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         if self.at(&TokenKind::Fn) {
-            return Err(self.error("nested functions are not supported"));
+            // Nested functions are local, non-recursive function values: the
+            // declaration becomes an immutable binding holding a closure.
+            let f = self.parse_fn()?;
+            if f.params.iter().any(|p| p.default.is_some()) {
+                return Err(Diagnostic::new(
+                    "parse",
+                    "default parameter values are not supported on nested functions",
+                    Some(f.span),
+                ));
+            }
+            let ret = match f.ret {
+                Some(r) => Some(r),
+                None => Some(TypeExpr::plain("Unit", f.span)),
+            };
+            let closure = Expr {
+                kind: ExprKind::Closure { params: f.params, ret, body: f.body },
+                span: f.span,
+            };
+            self.finish_stmt()?;
+            return Ok(Stmt::Let {
+                mutable: false,
+                name: f.name,
+                name_span: f.name_span,
+                ty: None,
+                value: closure,
+                span: f.span,
+            });
         }
         if self.at(&TokenKind::Let) || self.at(&TokenKind::Var) {
             return self.parse_let();
@@ -546,6 +672,24 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        if self.at(&TokenKind::LParen) {
+            let open = self.bump();
+            let mut fields = Vec::new();
+            if !self.at(&TokenKind::RParen) {
+                fields.push(self.parse_pattern()?);
+                while self.eat(&TokenKind::Comma) {
+                    if self.at(&TokenKind::RParen) {
+                        break;
+                    }
+                    fields.push(self.parse_pattern()?);
+                }
+            }
+            let close = self.expect(&TokenKind::RParen, "`)` after tuple pattern")?;
+            return Ok(Pattern {
+                kind: PatternKind::Tuple(fields),
+                span: open.span.join(close.span),
+            });
+        }
         let (name, span) = self.parse_qualified_name()?;
         let mut end = span;
         let mut fields = Vec::new();
@@ -584,7 +728,7 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::Colon, "`:` after closure parameter")?;
                 let ty = self.parse_type()?;
                 let span = pspan.join(ty.span);
-                params.push(Param { name: pname, name_span: pspan, ty, span });
+                params.push(Param { name: pname, name_span: pspan, ty, default: None, span });
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
@@ -623,6 +767,42 @@ impl<'a> Parser<'a> {
     fn parse_let(&mut self) -> Result<Stmt, Diagnostic> {
         let kw = self.bump();
         let mutable = discriminant(&kw.kind) == discriminant(&TokenKind::Var);
+        if self.at(&TokenKind::LParen) {
+            let open = self.bump();
+            let mut names = Vec::new();
+            let mut name_spans = Vec::new();
+            if !self.at(&TokenKind::RParen) {
+                loop {
+                    let (name, span) = self.expect_ident("a variable name")?;
+                    names.push(name);
+                    name_spans.push(span);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    if self.at(&TokenKind::RParen) {
+                        break;
+                    }
+                }
+            }
+            let _close = self.expect(&TokenKind::RParen, "`)` after binding list")?;
+            let ty = if self.eat(&TokenKind::Colon) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::Eq, "`=` in binding")?;
+            let value = self.parse_expr()?;
+            self.finish_stmt()?;
+            let span = kw.span.join(value.span);
+            return Ok(Stmt::LetTuple {
+                mutable,
+                names,
+                name_spans,
+                ty,
+                value,
+                span,
+            });
+        }
         let (name, name_span) = self.expect_ident("a variable name")?;
         let ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
@@ -667,6 +847,27 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(IfStmt { cond, then_block, else_branch, span: kw.span.join(end) })
+    }
+
+    fn parse_if_expr_after_kw(&mut self, kw_span: Span) -> Result<IfExpr, Diagnostic> {
+        let cond = self.parse_expr()?;
+        let then_block = self.parse_value_block()?;
+        let mut end = then_block.span;
+        let else_branch = if self.eat(&TokenKind::Else) {
+            if self.at(&TokenKind::If) {
+                let kw = self.bump();
+                let inner = self.parse_if_expr_after_kw(kw.span)?;
+                end = inner.span;
+                Some(ElseExprBranch::If(Box::new(inner)))
+            } else {
+                let block = self.parse_value_block()?;
+                end = block.span;
+                Some(ElseExprBranch::Block(block))
+            }
+        } else {
+            None
+        };
+        Ok(IfExpr { cond: Box::new(cond), then_block, else_branch, span: kw_span.join(end) })
     }
 
     fn parse_while(&mut self) -> Result<Stmt, Diagnostic> {
@@ -822,6 +1023,51 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Expr { kind: ExprKind::Bool(v), span }
             }
+            TokenKind::If => {
+                self.bump();
+                let ie = self.parse_if_expr_after_kw(span)?;
+                let span = ie.span;
+                Expr { kind: ExprKind::If(Box::new(ie)), span }
+            }
+            TokenKind::Fn => {
+                let kw_span = span;
+                self.bump();
+                self.expect(&TokenKind::LParen, "`(` after `fn`")?;
+                let mut params = Vec::new();
+                if !self.at(&TokenKind::RParen) {
+                    loop {
+                        let (pname, pspan) = self.expect_ident("a closure parameter")?;
+                        self.expect(&TokenKind::Colon, "`:` after parameter name")?;
+                        let ty = self.parse_type()?;
+                        let span = pspan.join(ty.span);
+                        params.push(Param {
+                            name: pname,
+                            name_span: pspan,
+                            ty,
+                            default: None,
+                            span,
+                        });
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                        if self.at(&TokenKind::RParen) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&TokenKind::RParen, "`)` after closure parameters")?;
+                let ret = if self.eat(&TokenKind::Arrow) {
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                let body = self.parse_block()?;
+                let span = kw_span.join(body.span);
+                return Ok(Expr {
+                    kind: ExprKind::Closure { params, ret, body },
+                    span,
+                });
+            }
             TokenKind::Pipe => {
                 self.bump();
                 return self.parse_closure(span, false);
@@ -847,12 +1093,43 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(_) => {
                 let (name, name_span) = self.parse_qualified_name()?;
+                let mut type_args = Vec::new();
+                let mut type_args_end = name_span;
+                if self.at(&TokenKind::ColonColon)
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::Lt)
+                    )
+                {
+                    self.bump(); // `::`
+                    self.bump(); // `<`
+                    while !self.at(&TokenKind::Gt) {
+                        type_args.push(self.parse_type()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    type_args_end = self
+                        .expect(&TokenKind::Gt, "`>` after type arguments")?
+                        .span;
+                }
                 if self.eat(&TokenKind::LParen) {
                     let (args, close) = self.parse_args()?;
                     Expr {
-                        kind: ExprKind::Call { name, name_span, args },
+                        kind: ExprKind::Call { name, name_span, args, type_args },
                         span: name_span.join(close),
                     }
+                } else if !type_args.is_empty() && !self.at(&TokenKind::LBrace) {
+                    Expr {
+                        kind: ExprKind::Var { name, type_args },
+                        span: name_span.join(type_args_end),
+                    }
+                } else if !type_args.is_empty() {
+                    return Err(Diagnostic::new(
+                        "parse",
+                        "explicit type arguments must be followed by `(`",
+                        Some(type_args_end),
+                    ));
                 } else if self.at(&TokenKind::LBrace) && looks_like_type_name(&name) {
                     self.bump();
                     let mut fields = Vec::new();
@@ -861,8 +1138,15 @@ impl<'a> Parser<'a> {
                             continue;
                         }
                         let (fname, fspan) = self.expect_ident("a field name")?;
-                        self.expect(&TokenKind::Colon, "`:` after field name")?;
-                        let value = self.parse_expr()?;
+                        let value = if self.eat(&TokenKind::Colon) {
+                            self.parse_expr()?
+                        } else {
+                            // Field shorthand: `Point { x, y }` uses local `x` and `y`.
+                            Expr {
+                                kind: ExprKind::Var { name: fname.clone(), type_args: Vec::new() },
+                                span: fspan,
+                            }
+                        };
                         fields.push(StructLitField { name: fname, name_span: fspan, value });
                         if !self.eat(&TokenKind::Comma) && !self.at(&TokenKind::RBrace) {
                             if self.peek().span.line <= self.prev().span.line {
@@ -878,15 +1162,38 @@ impl<'a> Parser<'a> {
                         kind: ExprKind::StructLit { name, name_span, fields },
                         span: name_span.join(close.span),
                     }
+                } else if !type_args.is_empty() {
+                    Expr {
+                        kind: ExprKind::Var { name, type_args },
+                        span: name_span.join(type_args_end),
+                    }
                 } else {
-                    Expr { kind: ExprKind::Var(name), span: name_span }
+                    Expr {
+                        kind: ExprKind::Var { name, type_args: Vec::new() },
+                        span: name_span,
+                    }
                 }
             }
             TokenKind::LParen => {
                 self.bump();
-                let inner = self.parse_expr()?;
-                let close = self.expect(&TokenKind::RParen, "`)`")?;
-                Expr { kind: inner.kind, span: span.join(close.span) }
+                let first = self.parse_expr()?;
+                if self.eat(&TokenKind::Comma) {
+                    let mut elems = vec![first];
+                    while !self.at(&TokenKind::RParen) {
+                        elems.push(self.parse_expr()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    let close = self.expect(&TokenKind::RParen, "`)` after tuple")?;
+                    Expr {
+                        kind: ExprKind::Tuple(elems),
+                        span: span.join(close.span),
+                    }
+                } else {
+                    let close = self.expect(&TokenKind::RParen, "`)`")?;
+                    Expr { kind: first.kind, span: span.join(close.span) }
+                }
             }
             other => {
                 return Err(Diagnostic::new(
@@ -902,6 +1209,21 @@ impl<'a> Parser<'a> {
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, Diagnostic> {
         loop {
             if self.eat(&TokenKind::Dot) {
+                if let TokenKind::Int(n) = self.peek().kind {
+                    let int_tok = self.bump();
+                    let name = n.to_string();
+                    let name_span = int_tok.span;
+                    let span = expr.span.join(name_span);
+                    expr = Expr {
+                        kind: ExprKind::Field {
+                            base: Box::new(expr),
+                            name,
+                            name_span,
+                        },
+                        span,
+                    };
+                    continue;
+                }
                 let (name, name_span) = self.expect_ident("a field or method name")?;
                 if self.eat(&TokenKind::LParen) {
                     let (args, close) = self.parse_args()?;
@@ -931,6 +1253,13 @@ impl<'a> Parser<'a> {
                         base: Box::new(expr),
                         index: Box::new(index),
                     },
+                    span,
+                };
+            } else if self.at(&TokenKind::Question) {
+                let q = self.bump();
+                let span = expr.span.join(q.span);
+                expr = Expr {
+                    kind: ExprKind::Try { base: Box::new(expr) },
                     span,
                 };
             } else {
@@ -1110,8 +1439,20 @@ fn main() {
     }
 
     #[test]
-    fn reports_nested_function() {
-        let d = parse("fn main() {\n    fn inner() {}\n}").unwrap_err();
+    fn nested_function_desugars_to_closure_binding() {
+        let program = parse("fn main() {\n    fn inner(x: Int) -> Int {\n        return x + 1\n    }\n}\n").unwrap();
+        match &program.items[0].body.stmts[0] {
+            Stmt::Let { name, value, .. } => {
+                assert_eq!(name, "inner");
+                assert!(matches!(value.kind, ExprKind::Closure { .. }));
+            }
+            other => panic!("unexpected stmt: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reports_nested_function_default() {
+        let d = parse("fn main() {\n    fn inner(x: Int = 1) {}\n}").unwrap_err();
         assert!(d.message.contains("nested functions"), "{}", d.message);
     }
 }

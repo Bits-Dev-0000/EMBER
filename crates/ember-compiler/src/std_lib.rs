@@ -17,6 +17,7 @@ pub fn std_source(name: &str) -> Option<&'static str> {
         "process" => Some(PROCESS),
         "env" => Some(ENV),
         "sync" => Some(SYNC),
+        "task" => Some(TASK),
         "error" => Some(ERROR),
         _ => None,
     }
@@ -33,6 +34,7 @@ pub const STD_MODULES: &[&str] = &[
     "process",
     "env",
     "sync",
+    "task",
     "error",
 ];
 
@@ -231,6 +233,31 @@ fn format(template: String, args: [String]) -> String {
 fn is_empty(s: String) -> Bool {
     return len(s) == 0
 }
+
+/// Create an empty string buffer. The handle is an `Int` and is `Copy`.
+fn buffer_new() -> Int {
+    return std_str_buffer_new()
+}
+
+/// Append `text` to the buffer without copying the text already stored.
+fn buffer_push(handle: Int, text: String) {
+    std_str_buffer_push(handle, text)
+}
+
+/// Number of characters currently in the buffer.
+fn buffer_len(handle: Int) -> Int {
+    return std_str_buffer_len(handle)
+}
+
+/// Return the buffer content as a new `String`. The buffer keeps its text.
+fn buffer_to_string(handle: Int) -> String {
+    return std_str_buffer_to_string(handle)
+}
+
+/// Remove all text from the buffer.
+fn buffer_clear(handle: Int) {
+    std_str_buffer_clear(handle)
+}
 "#;
 
 const COLLECTIONS: &str = r#"
@@ -288,6 +315,120 @@ fn vec_reverse<T>(items: [T]) -> [T] {
     while i >= 0 {
         push(out, clone(items[i]))
         i = i - 1
+    }
+    return out
+}
+
+/// Last element, or `None` when the array is empty. The array is not changed.
+fn vec_pop<T>(items: [T]) -> Option<T> {
+    if len(items) == 0 {
+        let missing: Option<T> = None
+        return missing
+    }
+    let last: Option<T> = Some(clone(items[len(items) - 1]))
+    return last
+}
+
+/// Copy of the array with `value` inserted at `index` (clamped to 0..len).
+fn vec_insert<T>(items: [T], index: Int, value: T) -> [T] {
+    var at = index
+    if at < 0 {
+        at = 0
+    }
+    if at > len(items) {
+        at = len(items)
+    }
+    var out: [T] = []
+    var i = 0
+    while i < len(items) {
+        if i == at {
+            push(out, clone(value))
+        }
+        push(out, clone(items[i]))
+        i = i + 1
+    }
+    if at >= len(items) {
+        push(out, value)
+    }
+    return out
+}
+
+/// Copy of the array without the element at `index` (out of range returns a copy).
+fn vec_remove<T>(items: [T], index: Int) -> [T] {
+    var out: [T] = []
+    var i = 0
+    while i < len(items) {
+        if i != index {
+            push(out, clone(items[i]))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Copy of the elements in `start..end` (bounds are clamped).
+fn vec_slice<T>(items: [T], start: Int, end: Int) -> [T] {
+    var s = start
+    var e = end
+    if s < 0 {
+        s = 0
+    }
+    if s > len(items) {
+        s = len(items)
+    }
+    if e < s {
+        e = s
+    }
+    if e > len(items) {
+        e = len(items)
+    }
+    var out: [T] = []
+    var i = s
+    while i < e {
+        push(out, clone(items[i]))
+        i = i + 1
+    }
+    return out
+}
+
+/// Copy of the array sorted in ascending order (insertion sort). Works for
+/// element types that support `>` (for example `Int`, `Float`, and `String`).
+fn vec_sort<T>(items: [T]) -> [T] {
+    var out = clone(items)
+    var i = 1
+    while i < len(out) {
+        var j = i
+        while j > 0 && out[j - 1] > out[j] {
+            let tmp = clone(out[j])
+            out[j] = clone(out[j - 1])
+            out[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// New array with `f` applied to every element.
+fn vec_map<T, U>(items: [T], f: fn(T) -> U) -> [U] {
+    var out: [U] = []
+    var i = 0
+    while i < len(items) {
+        push(out, f(clone(items[i])))
+        i = i + 1
+    }
+    return out
+}
+
+/// New array with only the elements where `f` returns true.
+fn vec_filter<T>(items: [T], f: fn(T) -> Bool) -> [T] {
+    var out: [T] = []
+    var i = 0
+    while i < len(items) {
+        if f(clone(items[i])) {
+            push(out, clone(items[i]))
+        }
+        i = i + 1
     }
     return out
 }
@@ -433,6 +574,54 @@ fn set_len<T>(s: Set<T>) -> Int {
 /// Copy of all items.
 fn set_to_vec<T>(s: Set<T>) -> [T] {
     return clone(s.items)
+}
+
+// Hash map with String keys and String values backed by the runtime hash
+// table. The handle is an `Int` (Copy), so it can cross task boundaries.
+
+/// Create an empty hash map. Returns a handle.
+fn hashmap_new() -> Int {
+    return std_collections_hashmap_new()
+}
+
+/// Insert or replace `key` with `value`.
+fn hashmap_set(handle: Int, key: String, value: String) {
+    std_collections_hashmap_set(handle, key, value)
+}
+
+/// Get the value for `key`, or `None`.
+fn hashmap_get(handle: Int, key: String) -> Option<String> {
+    return std_collections_hashmap_get(handle, key)
+}
+
+/// Remove `key` and return its old value, or `None`.
+fn hashmap_remove(handle: Int, key: String) -> Option<String> {
+    return std_collections_hashmap_remove(handle, key)
+}
+
+/// True when `key` is present.
+fn hashmap_contains(handle: Int, key: String) -> Bool {
+    return std_collections_hashmap_contains(handle, key)
+}
+
+/// Number of entries.
+fn hashmap_len(handle: Int) -> Int {
+    return std_collections_hashmap_len(handle)
+}
+
+/// All keys in sorted order.
+fn hashmap_keys(handle: Int) -> [String] {
+    return std_collections_hashmap_keys(handle)
+}
+
+/// All values, ordered by sorted key.
+fn hashmap_values(handle: Int) -> [String] {
+    return std_collections_hashmap_values(handle)
+}
+
+/// Remove every entry.
+fn hashmap_clear(handle: Int) {
+    std_collections_hashmap_clear(handle)
 }
 "#;
 
@@ -702,6 +891,114 @@ fn atomic_bool_load(handle: Int) -> Bool {
 /// Store an atomic `Bool`.
 fn atomic_bool_store(handle: Int, value: Bool) {
     std_sync_atomic_bool_store(handle, value)
+}
+
+/// Create a reader-writer locked integer. Returns a handle.
+fn rwlock_new(value: Int) -> Int {
+    return std_sync_rwlock_new(value)
+}
+
+/// Read the locked integer shared.
+fn rwlock_get(handle: Int) -> Int {
+    return std_sync_rwlock_get(handle)
+}
+
+/// Replace the locked integer exclusively.
+fn rwlock_set(handle: Int, value: Int) {
+    std_sync_rwlock_set(handle, value)
+}
+
+/// Add `delta` exclusively and return the new value.
+fn rwlock_add(handle: Int, delta: Int) -> Int {
+    return std_sync_rwlock_add(handle, delta)
+}
+
+/// Create a counting semaphore with `permits` permits. Returns a handle.
+fn semaphore_new(permits: Int) -> Int {
+    return std_sync_semaphore_new(permits)
+}
+
+/// Wait for one permit and take it.
+fn semaphore_acquire(handle: Int) {
+    std_sync_semaphore_acquire(handle)
+}
+
+/// Take one permit without waiting. Returns false when none is free.
+fn semaphore_try_acquire(handle: Int) -> Bool {
+    return std_sync_semaphore_try_acquire(handle)
+}
+
+/// Give one permit back.
+fn semaphore_release(handle: Int) {
+    std_sync_semaphore_release(handle)
+}
+
+/// Number of free permits.
+fn semaphore_available(handle: Int) -> Int {
+    return std_sync_semaphore_available(handle)
+}
+
+/// Create a barrier for `count` tasks. Returns a handle.
+fn barrier_new(count: Int) -> Int {
+    return std_sync_barrier_new(count)
+}
+
+/// Wait until `count` tasks reach the barrier.
+fn barrier_wait(handle: Int) {
+    std_sync_barrier_wait(handle)
+}
+"#;
+
+const TASK: &str = r#"
+// Thread pools and structured concurrency built on tasks and channels.
+
+/// Create a thread pool with `workers` worker threads (at least 1).
+/// Returns a pool handle. The handle is Copy and can cross task boundaries.
+fn pool_new(workers: Int) -> Int {
+    return std_task_pool_new(workers)
+}
+
+/// Submit a zero-argument job to the pool. Returns false when the pool is
+/// shut down.
+fn pool_submit(pool: Int, job: fn() -> Unit) -> Bool {
+    return std_task_pool_submit(pool, job)
+}
+
+/// Wait until all submitted jobs finish.
+fn pool_wait(pool: Int) {
+    std_task_pool_wait(pool)
+}
+
+/// Wait for all jobs, stop the worker threads, and free the pool handle.
+fn pool_shutdown(pool: Int) {
+    std_task_pool_shutdown(pool)
+}
+
+/// Create a structured-concurrency group handle.
+fn group_new() -> Int {
+    return scope_new()
+}
+
+/// Add a task to a group. The group waits for it on `group_wait` and cancels
+/// it on `group_cancel`.
+fn group_attach<T>(group: Int, task: Task<T>) {
+    scope_attach(group, task)
+}
+
+/// Wait for every task attached to the group.
+fn group_wait(group: Int) {
+    scope_wait(group)
+}
+
+/// Ask every task attached to the group to stop (cooperative).
+fn group_cancel(group: Int) {
+    scope_cancel(group)
+}
+
+/// Wait up to `ms` milliseconds for a task result. Returns `None` on timeout;
+/// the task keeps running in the background.
+fn timeout<T>(task: Task<T>, ms: Int) -> Option<T> {
+    return await_timeout(task, ms)
 }
 "#;
 

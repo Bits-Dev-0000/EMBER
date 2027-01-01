@@ -2,7 +2,7 @@
 
 use ember_ast::Type;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Infer {
     vars: Vec<Option<Type>>,
 }

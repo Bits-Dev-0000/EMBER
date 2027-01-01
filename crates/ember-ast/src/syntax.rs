@@ -35,6 +35,7 @@ pub struct Param {
     pub name: String,
     pub name_span: Span,
     pub ty: TypeExpr,
+    pub default: Option<Expr>,
     pub span: Span,
 }
 
@@ -93,8 +94,10 @@ pub struct TraitMethod {
 pub struct ImplDecl {
     pub trait_name: Option<String>,
     pub trait_span: Option<Span>,
+    pub generics: Vec<GenericParam>,
     pub type_name: String,
     pub type_span: Span,
+    pub type_args: Vec<TypeExpr>,
     pub methods: Vec<FnDecl>,
     pub span: Span,
 }
@@ -126,11 +129,22 @@ impl TypeExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
+    /// Final expression of a value block (used by expression-style `if`).
+    /// `None` for ordinary statement blocks.
+    pub tail: Option<Box<Expr>>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
+    LetTuple {
+        mutable: bool,
+        names: Vec<String>,
+        name_spans: Vec<Span>,
+        ty: Option<TypeExpr>,
+        value: Expr,
+        span: Span,
+    },
     Let {
         mutable: bool,
         name: String,
@@ -183,6 +197,7 @@ impl Stmt {
     pub fn span(&self) -> Span {
         match self {
             Stmt::Let { span, .. } => *span,
+            Stmt::LetTuple { span, .. } => *span,
             Stmt::Return { span, .. } => *span,
             Stmt::If(if_stmt) => if_stmt.span,
             Stmt::While { span, .. } => *span,
@@ -222,6 +237,7 @@ pub enum PatternKind {
     Wildcard,
     Binding(String),
     Variant { name: String, fields: Vec<Pattern> },
+    Tuple(Vec<Pattern>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -230,6 +246,21 @@ pub struct IfStmt {
     pub then_block: Block,
     pub else_branch: Option<ElseBranch>,
     pub span: Span,
+}
+
+/// Expression-style `if`: each branch is a block with an optional value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfExpr {
+    pub cond: Box<Expr>,
+    pub then_block: Block,
+    pub else_branch: Option<ElseExprBranch>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElseExprBranch {
+    Block(Block),
+    If(Box<IfExpr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -257,11 +288,15 @@ pub enum ExprKind {
     Float(f64),
     Str(String),
     Bool(bool),
-    Var(String),
+    Var {
+        name: String,
+        type_args: Vec<TypeExpr>,
+    },
     Call {
         name: String,
         name_span: Span,
         args: Vec<Expr>,
+        type_args: Vec<TypeExpr>,
     },
     Array(Vec<Expr>),
     StructLit {
@@ -298,6 +333,14 @@ pub enum ExprKind {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
+    /// Postfix `?`: unwrap `Result`/`Option` or return early.
+    Try {
+        base: Box<Expr>,
+    },
+    /// Tuple literal `(a, b, ...)`.
+    Tuple(Vec<Expr>),
+    /// Expression-style `if`.
+    If(Box<IfExpr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

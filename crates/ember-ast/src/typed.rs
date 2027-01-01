@@ -17,6 +17,7 @@ pub enum Type {
     String,
     Unit,
     Array(Box<Type>),
+    Tuple(Vec<Type>),
     Struct(String, Vec<Type>),
     Enum(String, Vec<Type>),
     Fn {
@@ -32,16 +33,11 @@ pub enum Type {
 
 impl Type {
     pub fn is_copy(&self) -> bool {
-        matches!(
-            self,
-            Type::Int
-                | Type::Float
-                | Type::Bool
-                | Type::Unit
-                | Type::Channel(_)
-                | Type::Fn { .. }
-                | Type::Var(_)
-        )
+        match self {
+            Type::Int | Type::Float | Type::Bool | Type::Unit | Type::Channel(_) | Type::Fn { .. } | Type::Var(_) => true,
+            Type::Tuple(elems) => elems.iter().all(Type::is_copy),
+            _ => false,
+        }
     }
 
     pub fn name(&self) -> String {
@@ -52,6 +48,10 @@ impl Type {
             Type::String => "String".to_string(),
             Type::Unit => "Unit".to_string(),
             Type::Array(elem) => format!("[{}]", elem.name()),
+            Type::Tuple(elems) => {
+                let parts: Vec<String> = elems.iter().map(Type::name).collect();
+                format!("({})", parts.join(", "))
+            }
             Type::Struct(name, args) => fmt_args(name, args),
             Type::Enum(name, args) => fmt_args(name, args),
             Type::Fn { params, ret } => {
@@ -73,6 +73,14 @@ impl Type {
             Type::String => "String".to_string(),
             Type::Unit => "Unit".to_string(),
             Type::Array(elem) => format!("Array__{}", elem.mangled_name()),
+            Type::Tuple(elems) => {
+                let mut out = "Tuple".to_string();
+                for e in elems {
+                    out.push_str("__");
+                    out.push_str(&e.mangled_name());
+                }
+                out
+            }
             Type::Struct(name, args) | Type::Enum(name, args) => {
                 let mut out = mangle(name);
                 for arg in args {
@@ -126,6 +134,8 @@ pub struct TypedProgram {
     pub fns: Vec<TypedFn>,
     pub structs: Vec<TypedStruct>,
     pub enums: Vec<TypedEnum>,
+    /// Types that opted into `Copy` via `impl Copy for T`.
+    pub copy_types: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +196,13 @@ pub enum TypedStmt {
         value: TypedExpr,
         span: Span,
     },
+    LetTuple {
+        mutable: bool,
+        ids: Vec<LocalId>,
+        names: Vec<String>,
+        value: TypedExpr,
+        span: Span,
+    },
     Return {
         value: Option<TypedExpr>,
         span: Span,
@@ -230,6 +247,7 @@ impl TypedStmt {
     pub fn span(&self) -> Span {
         match self {
             TypedStmt::Let { span, .. } => *span,
+            TypedStmt::LetTuple { span, .. } => *span,
             TypedStmt::Return { span, .. } => *span,
             TypedStmt::If(if_stmt) => if_stmt.span,
             TypedStmt::While { span, .. } => *span,
@@ -280,6 +298,7 @@ pub enum TypedPatternKind {
         variant: String,
         fields: Vec<TypedPattern>,
     },
+    Tuple(Vec<TypedPattern>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -339,6 +358,7 @@ pub enum TypedExprKind {
         args: Vec<TypedExpr>,
     },
     Array(Vec<TypedExpr>),
+    Tuple(Vec<TypedExpr>),
     StructLit {
         name: String,
         fields: Vec<TypedFieldInit>,
@@ -368,6 +388,20 @@ pub enum TypedExprKind {
         lhs: Box<TypedExpr>,
         rhs: Box<TypedExpr>,
     },
+    /// `base?`: match `Ok`/`Some` to a value, or return `Err`/`None` from the
+    /// enclosing function. `ret_ty` is that function's return type.
+    Try {
+        base: Box<TypedExpr>,
+        ret_ty: Type,
+    },
+    /// Expression-style `if` with value branches.
+    If {
+        cond: Box<TypedExpr>,
+        then_block: TypedBlock,
+        then_value: Box<TypedExpr>,
+        else_block: TypedBlock,
+        else_value: Box<TypedExpr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,9 +423,26 @@ pub enum Builtin {
     Send,
     Recv,
     Close,
+    TrySend,
+    TryRecv,
+    ChannelBounded,
+    SendTimeout,
+    RecvTimeout,
+    Cancel,
+    IsCancelled,
+    IsFinished,
+    AwaitTimeout,
+    Detach,
+    ScopeNew,
+    ScopeAttach,
+    ScopeWait,
+    ScopeCancel,
     Str,
     ToInt,
     ToFloat,
+    ParseInt,
+    ParseFloat,
+    FormatFloat,
     Assert,
     Clone,
     /// Standard-library native function; the index refers to [`STD_BUILTINS`].
@@ -402,6 +453,15 @@ pub enum Builtin {
 /// built-ins: they cannot be redefined, all arguments are borrowed, and
 /// user code normally calls them through the `std::*` modules.
 pub const STD_BUILTINS: &[&str] = &[
+    "std_collections_hashmap_new",
+    "std_collections_hashmap_set",
+    "std_collections_hashmap_get",
+    "std_collections_hashmap_remove",
+    "std_collections_hashmap_contains",
+    "std_collections_hashmap_len",
+    "std_collections_hashmap_keys",
+    "std_collections_hashmap_values",
+    "std_collections_hashmap_clear",
     "std_fs_read",
     "std_fs_write",
     "std_fs_append",
@@ -436,6 +496,11 @@ pub const STD_BUILTINS: &[&str] = &[
     "std_str_chars",
     "std_str_repeat",
     "std_str_format",
+    "std_str_buffer_new",
+    "std_str_buffer_push",
+    "std_str_buffer_len",
+    "std_str_buffer_to_string",
+    "std_str_buffer_clear",
     "std_env_get",
     "std_env_set",
     "std_env_remove",
@@ -476,6 +541,21 @@ pub const STD_BUILTINS: &[&str] = &[
     "std_sync_atomic_bool_new",
     "std_sync_atomic_bool_load",
     "std_sync_atomic_bool_store",
+    "std_sync_rwlock_new",
+    "std_sync_rwlock_get",
+    "std_sync_rwlock_set",
+    "std_sync_rwlock_add",
+    "std_sync_semaphore_new",
+    "std_sync_semaphore_acquire",
+    "std_sync_semaphore_try_acquire",
+    "std_sync_semaphore_release",
+    "std_sync_semaphore_available",
+    "std_sync_barrier_new",
+    "std_sync_barrier_wait",
+    "std_task_pool_new",
+    "std_task_pool_submit",
+    "std_task_pool_wait",
+    "std_task_pool_shutdown",
 ];
 
 pub fn std_builtin_index(name: &str) -> Option<u16> {

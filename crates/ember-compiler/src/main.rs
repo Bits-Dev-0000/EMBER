@@ -1,8 +1,8 @@
 //! `emberc` command-line interface.
 
 use ember_compiler::{
-    build_file, build_test_harness_file, check_file_with_warnings, doc_file, emit_rust_file,
-    EmberError,
+    build_file_cached, build_test_harness_file, check_file_with_warnings, doc_file,
+    emit_rust_file, EmberError,
 };
 use std::fs;
 use std::io::IsTerminal;
@@ -202,8 +202,8 @@ fn cmd_build(args: &[String]) -> i32 {
         Err(message) => return usage_error(&message),
     };
     let output = output.unwrap_or_else(|| default_output(&input));
-    match build_file(&input, &output) {
-        Ok(()) => 0,
+    match build_file_cached(&input, &output) {
+        Ok(_) => 0,
         Err(err) => report(&err, Some(&input)),
     }
 }
@@ -413,7 +413,7 @@ fn cmd_run(args: &[String]) -> i32 {
         std::env::consts::EXE_SUFFIX
     ));
 
-    if let Err(err) = build_file(&input, &exe) {
+    if let Err(err) = build_file_cached(&input, &exe) {
         return report(&err, Some(&input));
     }
 
