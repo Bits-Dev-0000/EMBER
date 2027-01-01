@@ -153,7 +153,7 @@ pub fn check_file_with_warnings(
 /// Build a Rust test harness for `path` at `output`: `main` runs every
 /// zero-argument top-level `test_*` function with a panic catcher.
 pub fn build_test_harness_file(path: &Path, output: &Path) -> Result<(), EmberError> {
-    let mut program = load_file(path)?;
+    let mut program = load_file(path).map_err(|e| tag_file(e, path))?;
     // Test files do not need a `main`; the harness provides its own.
     if !program.items.iter().any(|f| f.name == "main") {
         program.items.push(FnDecl {
@@ -166,7 +166,7 @@ pub fn build_test_harness_file(path: &Path, output: &Path) -> Result<(), EmberEr
             span: Span::default(),
         });
     }
-    let typed = check_program(program)?;
+    let typed = check_program(program).map_err(|e| tag_file(e, path))?;
     let rust = ember_codegen::generate_test_harness(&typed);
     compile_rust(&rust, output)
 }

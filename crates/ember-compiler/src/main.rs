@@ -115,6 +115,7 @@ fn use_color() -> bool {
 /// read.
 fn render_diagnostic(
     d: &ember_ast::Diagnostic,
+    fallback_path: Option<&str>,
     fallback: Option<&str>,
     level: &str,
     color: bool,
@@ -130,7 +131,8 @@ fn render_diagnostic(
     };
     if let Some(s) = d.span {
         if s.line > 0 {
-            let loc = match &d.file {
+            let file = d.file.as_deref().or(fallback_path);
+            let loc = match file {
                 Some(f) => format!("{}:{}:{}", f, s.line, s.col),
                 None => format!("line {}, column {}", s.line, s.col),
             };
@@ -147,14 +149,28 @@ fn render_diagnostic(
                 if let Some(text) = src.lines().nth((s.line - 1) as usize) {
                     let gutter = s.line.to_string();
                     let pad = " ".repeat(gutter.len());
-                    let caret_pad = " ".repeat(s.col.max(1) as usize - 1);
+                    let col0 = s.col.max(1) as usize - 1;
+                    let caret_pad = " ".repeat(col0);
+                    let line_len = text.chars().count();
+                    let span_len = if s.end > s.start { (s.end - s.start) as usize } else { 1 };
+                    let caret_len = span_len.min(line_len.saturating_sub(col0).max(1)).max(1);
                     let caret = if color {
-                        format!("\x1b[1;{accent}m^\x1b[0m")
+                        format!("\x1b[1;{accent}m{}\x1b[0m", "^".repeat(caret_len))
                     } else {
-                        "^".to_string()
+                        "^".repeat(caret_len)
+                    };
+                    let gutter_line = if color {
+                        format!("\x1b[36m{pad} |\x1b[0m")
+                    } else {
+                        format!("{pad} |")
+                    };
+                    let gutter_src = if color {
+                        format!("\x1b[36m{gutter} |\x1b[0m")
+                    } else {
+                        format!("{gutter} |")
                     };
                     out.push_str(&format!(
-                        "\n{pad} |\n{gutter} | {text}\n{pad} | {caret_pad}{caret}"
+                        "\n{gutter_line}\n{gutter_src} {text}\n{gutter_line} {caret_pad}{caret}"
                     ));
                 }
             }
@@ -171,17 +187,28 @@ fn render_diagnostic(
 }
 
 fn report(err: &EmberError, path: Option<&Path>) -> i32 {
+    let color = use_color();
     match err {
         EmberError::Diagnostics(diags) => {
+            let fallback_path = path.map(|p| p.display().to_string().replace('\\', "/"));
             let fallback = path.and_then(|p| fs::read_to_string(p).ok());
-            for d in diags {
+            for (i, d) in diags.iter().enumerate() {
+                if i > 0 {
+                    eprintln!();
+                }
                 eprintln!(
                     "{}",
-                    render_diagnostic(d, fallback.as_deref(), "error", use_color())
+                    render_diagnostic(
+                        d,
+                        fallback_path.as_deref(),
+                        fallback.as_deref(),
+                        "error",
+                        color
+                    )
                 );
             }
         }
-        other => eprintln!("{}", other.render_colored(use_color())),
+        other => eprintln!("{}", other.render_colored(color)),
     }
     1
 }
@@ -253,7 +280,14 @@ fn cmd_fmt(args: &[String]) -> i32 {
                 ok += 1;
             }
             Err(diag) => {
-                eprintln!("warning: {}: skipped, {diag}", path.display());
+                if use_color() {
+                    eprintln!(
+                        "\x1b[1;33mwarning\x1b[0m: {}: skipped, {diag}",
+                        path.display()
+                    );
+                } else {
+                    eprintln!("warning: {}: skipped, {diag}", path.display());
+                }
                 failed += 1;
             }
         }
@@ -265,8 +299,12 @@ fn cmd_fmt(args: &[String]) -> i32 {
     }
 }
 
-fn print_warning(d: &ember_ast::Diagnostic, fallback: Option<&str>) {
-    eprintln!("{}", render_diagnostic(d, fallback, "warning", use_color()));
+fn print_warning(d: &ember_ast::Diagnostic, path: Option<&Path>, fallback: Option<&str>) {
+    let file = path.map(|p| p.display().to_string().replace('\\', "/"));
+    eprintln!(
+        "{}",
+        render_diagnostic(d, file.as_deref(), fallback, "warning", use_color())
+    );
 }
 
 fn cmd_check(args: &[String]) -> i32 {
@@ -277,7 +315,7 @@ fn cmd_check(args: &[String]) -> i32 {
     let (result, warnings) = check_file_with_warnings(&input);
     let source = fs::read_to_string(&input).ok();
     for w in &warnings {
-        print_warning(w, source.as_deref());
+        print_warning(w, Some(&input), source.as_deref());
     }
     match result {
         Ok(_) => 0,
@@ -343,10 +381,21 @@ fn cmd_test(args: &[String]) -> i32 {
                 let status = parts.next().unwrap_or("");
                 let name = parts.next().unwrap_or("");
                 let msg = parts.next().unwrap_or("");
+                let color = use_color();
                 if status == "ok" {
-                    println!("test {file}::{name} ... ok");
+                    if color {
+                        println!("test {file}::{name} ... \x1b[1;32mok\x1b[0m");
+                    } else {
+                        println!("test {file}::{name} ... ok");
+                    }
                 } else {
-                    println!("test {file}::{name} ... FAILED: {msg}");
+                    if color {
+                        println!(
+                            "test {file}::{name} ... \x1b[1;31mFAILED\x1b[0m: {msg}"
+                        );
+                    } else {
+                        println!("test {file}::{name} ... FAILED: {msg}");
+                    }
                     failed_total += 1;
                 }
             } else {
